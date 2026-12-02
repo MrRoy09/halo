@@ -1,10 +1,11 @@
-"""The ``inkling2_relative_flex`` attention: Inkling 2's attention layers on compiled FlexAttention, the relative
-logits read per score at their compact ``[batch, heads, q_len, rel_extent]`` size, the sinks applied from the softmax
-normalizer, and causality, the sliding window, padding and packed documents in one block mask per row and forward. A
-KV-cache decode step runs the eager attention."""
+"""The ``inkling2_relative_flex`` attention: Inkling 2's attention layers with the relative logits read at their
+compact ``[batch, heads, q_len, rel_extent]`` size and the sinks applied from the softmax normalizer, on Halo's Triton
+kernels in 16 bits and on compiled FlexAttention in fp32, whose block mask per row carries causality, the sliding
+window, padding and packed documents. A KV-cache decode step runs the eager attention."""
 
 from __future__ import annotations
 
+import itertools
 import logging
 from typing import NamedTuple
 
@@ -14,6 +15,8 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_block_mask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+from halo.kernels.relative_attention import relative_attention
 
 logger = logging.getLogger(__name__)
 
@@ -114,6 +117,39 @@ def _row_block_masks(
     return block_masks
 
 
+def _runs_relative_attention(query: torch.Tensor) -> bool:
+    """16-bit CUDA attention at a power-of-two head width runs Halo's Triton kernels, which read the bias rows tile by
+    tile where FlexAttention gathers them score by score; fp32 keeps FlexAttention."""
+    head_dim = query.shape[-1]
+    return (
+        query.is_cuda
+        and query.dtype in (torch.bfloat16, torch.float16)
+        and head_dim >= 16
+        and not head_dim & (head_dim - 1)
+    )
+
+
+def _row_bounds(
+    position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each row's first keys and non-padding keys, int32 ``[batch, seq]``, shared by every layer of the forward."""
+    cache = getattr(position_ids, _BLOCK_MASKS_ATTR, None)
+    if cache is None:
+        cache = {}
+        setattr(position_ids, _BLOCK_MASKS_ATTR, cache)
+    key = ("bounds", window, batch, length)
+    entry = cache.get(key)
+    if entry is not None and entry[0] is padding_mask:
+        return entry[1]
+    first = _first_keys(position_ids, window, batch, length).contiguous()
+    if padding_mask is None:
+        valid = torch.ones(batch, length, dtype=torch.int32, device=first.device)
+    else:
+        valid = padding_mask.bool().to(torch.int32).contiguous()
+    cache[key] = (padding_mask, (first, valid))
+    return first, valid
+
+
 def _relative_score_mod(position_bias: torch.Tensor):
     """Adds the ``[1, heads, q_len, rel_extent]`` logits' entry at each score's distance, none at or past
     ``rel_extent``."""
@@ -193,6 +229,9 @@ def inkling2_relative_flex_attention(
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+    if _runs_relative_attention(query):
+        first, valid = _row_bounds(position_ids, attention_mask, sliding_window, batch, length)
+        return relative_attention(query, key, value, position_bias, sinks, first, valid, scaling), None
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
@@ -273,7 +312,13 @@ def warm_inkling2_relative_flex_kernels(
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents
         position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
-        for records_grad in (True, False):
+        # A padded batch compiles Halo's kernels of their own (their padding branch is a compile-time switch);
+        # FlexAttention reads padding from a tensor either way.
+        padded = torch.ones(1, seq, dtype=torch.long, device=device)
+        padded[:, -1] = 0
+        probe = torch.empty(1, 1, 1, call.head_dim, device=device, dtype=dtype)
+        padding_masks = (None, padded) if _runs_relative_attention(probe) else (None,)
+        for records_grad, padding_mask in itertools.product((True, False), padding_masks):
 
             def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
                 return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
@@ -283,7 +328,7 @@ def warm_inkling2_relative_flex_kernels(
                 zeros(1, call.heads, seq, call.head_dim),
                 zeros(1, call.kv_heads, seq, call.head_dim),
                 zeros(1, call.kv_heads, seq, call.head_dim),
-                None,
+                padding_mask,
                 call.scaling,
                 # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
                 position_bias=zeros(1, seq, call.heads, call.extent).transpose(1, 2),

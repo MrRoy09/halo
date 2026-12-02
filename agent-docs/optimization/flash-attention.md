@@ -268,7 +268,7 @@ Every row is what the loader picks on its own; the reason for each redirect is i
 | Laguna | through remote code → SDPA with a warning, and a pinned flash label raises: its flash call never receives the sliding window (`remote_code_flash_loses_window`). In-library classes: FA4 on Blackwell, FA3 on Hopper |
 | LFM2-VL | → SDPA (its SigLIP2 tower declares no flash support, and `declares_flash_attention` reads each sub-model's class) |
 | DeepSeek-V4 | → eager (the family spec's `eager_only_attention`) |
-| Inkling 2 | → `inkling2_relative_flex` on CUDA (the family spec's `toolkit_attention`): FlexAttention with the relative logits and sinks, whatever is pinned except `eager`; eager on CPU ([Inkling 2](../models/inkling2.md)) |
+| Inkling 2 | → `inkling2_relative_flex` on CUDA (the family spec's `toolkit_attention`): Halo's Triton kernels in 16 bits and FlexAttention in fp32, with the relative logits and sinks, whatever is pinned except `eager`; eager on CPU ([Inkling 2](../models/inkling2.md)) |
 | GLM-5 Next · Inkling | → SDPA (upstream declares no flash support) |
 | Step-3.7 Flash | → SDPA (upstream declares no flash support), built as `sdpa_flex_sliding` on CUDA: FlexAttention on the sliding layers and on the full layers' packed or padded rows |
 | Qwen3.8-Flash-Next | → SDPA (upstream declares no flash support); its sparse layers run the block-sparse kernel (`HALO_QSA_KERNEL=auto`) where it can run, the tiled QSA elsewhere (`full_determinism`, non-CUDA, unsupported dtype or shape) |
