@@ -42,9 +42,10 @@ _APPLIER_DEFAULT_OFF_FLAGS = ("rope", "swiglu", "geglu")
 _TOOLKIT_LIGER_APPLIERS = build_liger_appliers(LIGER_FAMILY_SPECS)
 
 # Model types whose fused GLU survives an EP layer: a toolkit spec names the dense and shared-expert
-# MLPs, which every EP layer adopts unchanged; a spec naming none has at most upstream's routed-expert swap.
+# MLPs, or the expert activation, which every EP layer adopts unchanged; a spec naming none has at most upstream's
+# routed-expert swap.
 _TOOLKIT_GLU_SURVIVES_EP = frozenset(
-    model_type for spec in LIGER_FAMILY_SPECS if spec.glu_mlp for model_type in spec.model_types
+    model_type for spec in LIGER_FAMILY_SPECS if spec.glu_mlp or spec.softcapped_glu for model_type in spec.model_types
 )
 
 # Per-family loss defaults, read off each toolkit applier's own signature so the two stay in sync.

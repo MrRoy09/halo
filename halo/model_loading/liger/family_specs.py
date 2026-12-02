@@ -43,6 +43,9 @@ class LigerFamilySpec:
     # MLP classes whose forward is exactly `down(act(gate(x)) * up(x))` over `gate_proj`/`up_proj`/
     # `down_proj`. A clamped, scaled or differently-named GLU must not be listed.
     glu_mlp: tuple[str, ...] = ()
+    # Activation classes computing `softcap(gate) * sigmoid(gate) * softcap(up)` from `gate_softcap.softcap` and
+    # `up_softcap.softcap` (Inkling 2), served by `halo.kernels.softcapped_glu` under the same GLU flag.
+    softcapped_glu: tuple[str, ...] = ()
     # `*ForCausalLM` classes whose forward the generic fused loss reproduces exactly.
     causal_lm: tuple[str, ...] = ()
     # The head casts its logits to fp32, which a forward with no labels keeps: a log-softmax over them runs in that dtype.
@@ -73,7 +76,14 @@ class LigerFamilySpec:
         # The remote patch runs only on a module defining every identifying class, which is what lets
         # a revision that renamed one be reported rather than fail its model load.
         unidentified = sorted(
-            set(self.rms_norm + self.gated_rms_norm + self.unweighted_rms_norm + self.glu_mlp + self.causal_lm)
+            set(
+                self.rms_norm
+                + self.gated_rms_norm
+                + self.unweighted_rms_norm
+                + self.glu_mlp
+                + self.softcapped_glu
+                + self.causal_lm
+            )
             - set(self.remote_classes)
         )
         if self.remote_classes and unidentified:
@@ -112,7 +122,16 @@ class LigerFamilySpec:
         # A role upstream also claims is caught at patch time, on the class upstream replaced.
         if self.delegates_to_upstream and not (
             self.modeling_module
-            and (self.rms_norm or self.gated_rms_norm or self.unweighted_rms_norm or self.glu_mlp or self.causal_lm)
+            and any(
+                (
+                    self.rms_norm,
+                    self.gated_rms_norm,
+                    self.unweighted_rms_norm,
+                    self.glu_mlp,
+                    self.softcapped_glu,
+                    self.causal_lm,
+                )
+            )
         ):
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} delegates to upstream Liger but adds no role "
@@ -297,6 +316,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         modeling_module="transformers.models.inkling2.modeling_inkling2",
         rms_norm=("Inkling2RMSNorm",),
         unweighted_rms_norm=("Inkling2UnweightedRMSNorm",),
+        softcapped_glu=("Inkling2SoftcappedSwiGLU",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
     ),
@@ -306,6 +326,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         modeling_module="transformers.models.inkling2_loop.modeling_inkling2_loop",
         rms_norm=("Inkling2LoopRMSNorm",),
         unweighted_rms_norm=("Inkling2LoopUnweightedRMSNorm",),
+        softcapped_glu=("Inkling2LoopSoftcappedSwiGLU",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
     ),

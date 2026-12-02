@@ -581,6 +581,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_reward_scorer_flex_sliding.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "gemma4"), timeout=900
     ),
+    "kernels/test_softcapped_glu.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_softcap_window_attention.py": TestSpec(
         nproc=1,
         markers=("gpu", "core", "1gpu"),

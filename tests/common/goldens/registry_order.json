@@ -352,9 +352,11 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [
     "Mistral4MLP"
    ],
+   "softcapped_glu": [],
    "causal_lm": [
     "Mistral4ForCausalLM"
    ],
@@ -378,7 +380,9 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [],
+   "softcapped_glu": [],
    "causal_lm": [
     "ZayaForCausalLM"
    ],
@@ -400,7 +404,9 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [],
+   "softcapped_glu": [],
    "causal_lm": [
     "DeepseekV4ForCausalLM"
    ],
@@ -424,9 +430,11 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [
     "Glm4MoeLiteMLP"
    ],
+   "softcapped_glu": [],
    "causal_lm": [
     "Glm4MoeLiteForCausalLM"
    ],
@@ -450,9 +458,11 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [
     "LagunaMLP"
    ],
+   "softcapped_glu": [],
    "causal_lm": [
     "LagunaForCausalLM"
    ],
@@ -484,7 +494,9 @@
    "gated_rms_norm": [
     "Glm5NextTextRMSNormGated"
    ],
+   "unweighted_rms_norm": [],
    "glu_mlp": [],
+   "softcapped_glu": [],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
@@ -506,7 +518,9 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [],
+   "softcapped_glu": [],
    "causal_lm": [
     "NemotronHForCausalLM"
    ],
@@ -531,7 +545,9 @@
    "gated_rms_norm": [
     "Qwen3_5RMSNormGated"
    ],
+   "unweighted_rms_norm": [],
    "glu_mlp": [],
+   "softcapped_glu": [],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
@@ -554,9 +570,11 @@
    "gated_rms_norm": [
     "Qwen3_5MoeRMSNormGated"
    ],
+   "unweighted_rms_norm": [],
    "glu_mlp": [
     "Qwen3_5MoeMLP"
    ],
+   "softcapped_glu": [],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
@@ -580,9 +598,11 @@
    "gated_rms_norm": [
     "Qwen3NextRMSNormGated"
    ],
+   "unweighted_rms_norm": [],
    "glu_mlp": [
     "Qwen3NextMLP"
    ],
+   "softcapped_glu": [],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
@@ -604,7 +624,9 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [],
+   "softcapped_glu": [],
    "causal_lm": [
     "Qwen4ExpForCausalLM"
    ],
@@ -628,7 +650,9 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [],
+   "softcapped_glu": [],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
@@ -652,7 +676,9 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [],
+   "softcapped_glu": [],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
@@ -676,9 +702,11 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [
     "Gemma4TextMLP"
    ],
+   "softcapped_glu": [],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
@@ -702,7 +730,9 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [],
+   "softcapped_glu": [],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
@@ -725,7 +755,9 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [],
+   "softcapped_glu": [],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
@@ -748,7 +780,13 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [
+    "Inkling2UnweightedRMSNorm"
+   ],
    "glu_mlp": [],
+   "softcapped_glu": [
+    "Inkling2SoftcappedSwiGLU"
+   ],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
@@ -771,7 +809,13 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [
+    "Inkling2LoopUnweightedRMSNorm"
+   ],
    "glu_mlp": [],
+   "softcapped_glu": [
+    "Inkling2LoopSoftcappedSwiGLU"
+   ],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
@@ -793,7 +837,9 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [],
+   "softcapped_glu": [],
    "causal_lm": [
     "Lfm2ForCausalLM"
    ],
@@ -817,7 +863,9 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [],
+   "softcapped_glu": [],
    "causal_lm": [
     "Lfm2MoeForCausalLM"
    ],
@@ -839,9 +887,11 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [
     "Cohere2MLP"
    ],
+   "softcapped_glu": [],
    "causal_lm": [
     "Cohere2ForCausalLM"
    ],
@@ -865,9 +915,11 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [
     "Cohere2MoeMLP"
    ],
+   "softcapped_glu": [],
    "causal_lm": [
     "Cohere2MoeForCausalLM"
    ],
@@ -892,7 +944,9 @@
    "rms_norm_offset": 1.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [],
+   "softcapped_glu": [],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
@@ -915,7 +969,9 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "native",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [],
+   "softcapped_glu": [],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
@@ -938,9 +994,11 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [
     "BailingMoeV2MLP"
    ],
+   "softcapped_glu": [],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
@@ -965,9 +1023,11 @@
    "rms_norm_offset": 0.0,
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
+   "unweighted_rms_norm": [],
    "glu_mlp": [
     "BailingMoeV3MLP"
    ],
+   "softcapped_glu": [],
    "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,

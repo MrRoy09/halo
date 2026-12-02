@@ -190,7 +190,8 @@ def test_every_declared_class_exists(subtests):
     for spec in NATIVE_SPECS:
         with subtests.test(spec.model_types[0]):
             module = importlib.import_module(spec.modeling_module)
-            for name in spec.rms_norm + spec.gated_rms_norm + spec.unweighted_rms_norm + spec.glu_mlp + spec.causal_lm:
+            roles = (spec.rms_norm, spec.gated_rms_norm, spec.unweighted_rms_norm, spec.glu_mlp, spec.softcapped_glu)
+            for name in sum(roles, spec.causal_lm):
                 assert isinstance(getattr(module, name, None), type), (
                     f"{spec.modeling_module} defines no class {name!r}"
                 )
@@ -513,7 +514,7 @@ def test_the_applier_offers_only_the_roles_the_spec_fills(subtests):
                 assert parameters == upstream, f"{spec.model_types[0]} no longer offers upstream's kernel set"
                 continue
             assert ("rms_norm" in parameters) == bool(spec.rms_norm or spec.gated_rms_norm or spec.unweighted_rms_norm)
-            assert ("swiglu" in parameters) == bool(spec.glu_mlp)
+            assert ("swiglu" in parameters) == bool(spec.glu_mlp or spec.softcapped_glu)
             assert ("fused_linear_cross_entropy" in parameters) == bool(spec.causal_lm)
 
 

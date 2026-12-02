@@ -13,6 +13,7 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.softcapped_glu import softcapped_glu
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -195,6 +196,17 @@ def _fused_glu_mlp_class(original: type) -> type:
     return _rebrand(_FusedGluMLP, original, "glu_mlp")
 
 
+def _softcapped_glu_class(original: type) -> type:
+    """Class-level only: the EP layer latches ``act_fn.forward`` when it adopts the experts, after which an instance
+    patch would not reach it."""
+
+    class _FusedSoftcappedGLU(original):
+        def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+            return softcapped_glu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
+
+    return _rebrand(_FusedSoftcappedGLU, original, "softcapped_glu")
+
+
 def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) -> list[str]:
     """Swap every role the spec fills and the flags enable; idempotent, returns the roles patched."""
     patched: list[str] = []
@@ -220,6 +232,13 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             if getattr(original, _PATCHED_MARKER, None) != "glu_mlp":
                 setattr(module, name, _fused_glu_mlp_class(original))
         patched.append(f"GLU({', '.join(spec.glu_mlp)})")
+
+    if _glu_flag_on(flags) and spec.softcapped_glu:
+        for name in spec.softcapped_glu:
+            original = _named_class(module, name, spec)
+            if getattr(original, _PATCHED_MARKER, None) != "softcapped_glu":
+                setattr(module, name, _softcapped_glu_class(original))
+        patched.append(f"SoftcappedGLU({', '.join(spec.softcapped_glu)})")
 
     # Only where the spec declares the rotary is Liger's; under delegation the role is upstream's.
     if flags.get("rope") and spec.rope:
