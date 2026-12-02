@@ -85,7 +85,7 @@ class LigerApplier:
             yield "cross_entropy", loss_defaults["cross_entropy"]
             if spec.causal_lm:
                 yield "fused_linear_cross_entropy", loss_defaults["fused_linear_cross_entropy"]
-            if spec.rms_norm or spec.gated_rms_norm:
+            if spec.rms_norm or spec.gated_rms_norm or spec.unweighted_rms_norm:
                 yield "rms_norm", True
             if spec.glu_mlp:
                 yield GLU_FLAGS[0], True

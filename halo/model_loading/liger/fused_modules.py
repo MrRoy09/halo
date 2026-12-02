@@ -96,6 +96,15 @@ def _native_rms_norm_class(original: type, *, casting_mode: str) -> type:
     return _rebrand(_NativeRMSNorm, original, "rms_norm")
 
 
+def _unweighted_rms_norm_class(original: type) -> type:
+    class _NativeUnweightedRMSNorm(original):
+        native_rms_casting_mode = "gemma"
+        with_scale = False
+        forward = native_rms_norm_forward
+
+    return _rebrand(_NativeUnweightedRMSNorm, original, "unweighted_rms_norm")
+
+
 def _configure_liger_rms_norm(module: nn.Module, *, offset: float, casting_mode: str) -> None:
     """Set the attributes ``LigerRMSNorm.forward`` reads. ``in_place`` (the llama mode reuses the incoming gradient
     buffer) is correct only while no norm output adds straight into a residual, as ``AddBackward`` hands both inputs
@@ -190,7 +199,7 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
     """Swap every role the spec fills and the flags enable; idempotent, returns the roles patched."""
     patched: list[str] = []
 
-    if flags.get("rms_norm") and (spec.rms_norm or spec.gated_rms_norm):
+    if flags.get("rms_norm") and (spec.rms_norm or spec.gated_rms_norm or spec.unweighted_rms_norm):
         for name in spec.rms_norm:
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "rms_norm":
@@ -199,7 +208,11 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             original = _named_class(module, name, spec)
             if getattr(original, _PATCHED_MARKER, None) != "gated_rms_norm":
                 setattr(module, name, _fused_gated_rms_norm_class(original))
-        patched.append(f"RMSNorm({', '.join(spec.rms_norm + spec.gated_rms_norm)})")
+        for name in spec.unweighted_rms_norm:
+            original = _named_class(module, name, spec)
+            if getattr(original, _PATCHED_MARKER, None) != "unweighted_rms_norm":
+                setattr(module, name, _unweighted_rms_norm_class(original))
+        patched.append(f"RMSNorm({', '.join(spec.rms_norm + spec.gated_rms_norm + spec.unweighted_rms_norm)})")
 
     if _glu_flag_on(flags) and spec.glu_mlp:
         for name in spec.glu_mlp:
@@ -228,6 +241,13 @@ def _bind_forward(module: nn.Module, forward: Callable) -> None:
     module.forward = functools.partial(forward, module)
 
 
+def _bind_unweighted_rms_norm(module: nn.Module) -> None:
+    """Gemma's weightless mode of the native forward: fp32 math, cast back to the input dtype."""
+    module.native_rms_casting_mode = "gemma"
+    module.with_scale = False
+    _bind_forward(module, native_rms_norm_forward)
+
+
 def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> None:
     """Apply the same roles to a built model, matched by class name. Every module binding survives
     ``torch.save``/``torch.load``; the fused-loss head's does not."""
@@ -246,6 +266,8 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
             elif name in spec.gated_rms_norm and getattr(type(module), _PATCHED_MARKER, None) != "gated_rms_norm":
                 _bridge_gated_norm(module)
                 _bind_forward(module, fused_gated_rms_norm_forward)
+            elif name in spec.unweighted_rms_norm:
+                _bind_unweighted_rms_norm(module)
     if _glu_flag_on(flags):
         for module in model.modules():
             if type(module).__name__ not in spec.glu_mlp:

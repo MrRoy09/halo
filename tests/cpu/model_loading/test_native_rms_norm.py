@@ -14,6 +14,7 @@ from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm
 from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteRMSNorm
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextRMSNormGated
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRMSNorm
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopUnweightedRMSNorm
 from transformers.models.laguna.modeling_laguna import LagunaRMSNorm
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeMLP
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRMSNorm
@@ -114,13 +115,19 @@ def test_the_casting_mode_is_observable_in_bf16():
     assert llama_mismatch < gemma_mismatch, (llama_mismatch, gemma_mismatch)
 
 
+def _staged_norms(module, spec) -> SimpleNamespace:
+    """A stand-in for the modeling module holding every norm class the spec names, leaving transformers' untouched."""
+    names = spec.rms_norm + spec.gated_rms_norm + spec.unweighted_rms_norm
+    return SimpleNamespace(__name__=module.__name__, **{name: getattr(module, name) for name in names})
+
+
 @pytest.mark.parametrize(
     "spec", [s for s in LIGER_FAMILY_SPECS if s.rms_norm_kernel == "native"], ids=lambda s: s.model_types[0]
 )
 def test_the_applier_installs_each_familys_casting_mode(spec):
     """Runs on a stand-in for the modeling module, leaving transformers' classes untouched."""
     module = importlib.import_module(spec.modeling_module)
-    staged = SimpleNamespace(__name__=module.__name__, **{name: getattr(module, name) for name in spec.rms_norm})
+    staged = _staged_norms(module, spec)
     apply_fused_modules(staged, spec, {"rms_norm": True})
     other_mode = "llama" if spec.rms_norm_casting_mode == "gemma" else "gemma"
     torch.manual_seed(0)
@@ -144,6 +151,43 @@ def test_the_applier_installs_each_familys_casting_mode(spec):
         )
 
 
+UNWEIGHTED_SPECS = [s for s in LIGER_FAMILY_SPECS if s.unweighted_rms_norm]
+
+
+@pytest.mark.parametrize("act_dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+@pytest.mark.parametrize("spec", UNWEIGHTED_SPECS, ids=lambda s: s.model_types[0])
+def test_the_installed_unweighted_norm_is_the_eager_one(spec, act_dtype):
+    """Forward and input gradient; the eager body upcasts to fp32 and casts back, and so must the fused kernel."""
+    module = importlib.import_module(spec.modeling_module)
+    staged = _staged_norms(module, spec)
+    apply_fused_modules(staged, spec, {"rms_norm": True})
+    torch.manual_seed(0)
+    x = (torch.randn(5, 7, 96) * 3 + 1).to(act_dtype)
+    grad = torch.randn(5, 7, 96).to(act_dtype)
+    tol = {"rtol": 1e-5, "atol": 1e-5} if act_dtype == torch.float32 else {"rtol": 2e-2, "atol": 2e-2}
+    for name in spec.unweighted_rms_norm:
+        eager, installed = getattr(module, name)(eps=1e-5), getattr(staged, name)(eps=1e-5)
+        assert type(installed) is not type(eager), f"{name}: the applier installed no native norm"
+        x_eager, x_native = x.clone().requires_grad_(), x.clone().requires_grad_()
+        out_eager, out_native = eager(x_eager), installed(x_native)
+        out_eager.backward(grad)
+        out_native.backward(grad)
+        assert out_native.dtype == out_eager.dtype == act_dtype
+        torch.testing.assert_close(out_native, out_eager, **tol)
+        torch.testing.assert_close(x_native.grad, x_eager.grad, **tol)
+
+
+def test_the_unweighted_norm_check_sees_a_dropped_epsilon():
+    """At eps comparable to mean(x²), an installed norm that read another epsilon would fail the check above."""
+    torch.manual_seed(0)
+    x = torch.randn(4, 96) * 0.01
+    eager = Inkling2LoopUnweightedRMSNorm(eps=1e-3)
+    assert not torch.allclose(eager(x), Inkling2LoopUnweightedRMSNorm(eps=1e-6)(x), rtol=1e-5, atol=1e-5)
+    native = Inkling2LoopUnweightedRMSNorm(eps=1e-3)
+    apply_fused_modules_to_model(native, _spec("inkling2_loop"), {"rms_norm": True})
+    torch.testing.assert_close(native(x), eager(x), rtol=1e-5, atol=1e-5)
+
+
 def _spec(model_type: str):
     return next(spec for spec in LIGER_FAMILY_SPECS if model_type in spec.model_types)
 
@@ -157,6 +201,13 @@ def _plain_state(module: torch.nn.Module) -> dict:
     [
         ("qwen3_moe", {"rms_norm": True}, lambda: Qwen3MoeRMSNorm(96, eps=1e-6), native_rms_norm_forward, 96),
         ("laguna", {"rms_norm": True}, lambda: LagunaRMSNorm(96, eps=1e-6), LigerRMSNorm.forward, None),
+        (
+            "inkling2_loop",
+            {"rms_norm": True},
+            lambda: Inkling2LoopUnweightedRMSNorm(eps=1e-6),
+            native_rms_norm_forward,
+            96,
+        ),
         (
             "glm5_next",
             {"rms_norm": True},
@@ -172,7 +223,7 @@ def _plain_state(module: torch.nn.Module) -> dict:
             TINY_QWEN35_MOE_CONFIG["hidden_size"],
         ),
     ],
-    ids=("native_norm", "liger_norm", "gated_norm", "fused_glu_mlp"),
+    ids=("native_norm", "liger_norm", "unweighted_norm", "gated_norm", "fused_glu_mlp"),
 )
 def test_an_instance_patched_module_survives_torch_save_and_load(model_type, flags, build, forward, hidden):
     """A bound method pickles as a name lookup, so ``torch.load`` fails or silently binds the class's forward. Liger
