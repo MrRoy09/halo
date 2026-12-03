@@ -1,8 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document, and as fused kernels the block and message attention residuals, the
-head-vector L2 clips, the message gates, the attention output gate and the static short convolutions; the LM head runs
-padded to an aligned vocabulary."""
+head-vector L2 clips, the message gates, the attention output gate and the static and dynamic short convolutions; the
+LM head runs padded to an aligned vocabulary."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from halo.kernels.block_attention_residual import block_attention_residual
 from halo.kernels.l2_clip import l2_clip
 from halo.kernels.message_gate import gated_blend, normed_pair, sigmoid_gate
 from halo.kernels.padded_head import padded_head_logits
-from halo.kernels.short_convolution import short_convolution
+from halo.kernels.short_convolution import dynamic_short_convolution, short_convolution
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import LINEAR_HEAD_FORWARD_ATTR
@@ -249,6 +249,17 @@ def _short_convolution_forward(upstream):
     return forward
 
 
+def _kernel_positions(module: nn.Module, hidden_states: torch.Tensor) -> torch.Tensor | None:
+    """The ``[1, seq]`` document positions a fused convolution stops its taps at, or None where the row index alone
+    bounds them. Raises on a batch whose rows the taps cannot tell apart."""
+    _layer_crossing_taps(module, hidden_states)
+    positions = getattr(module, "document_positions", None)
+    # Several position rows never restart inside a row (checked above), so the row index alone bounds the taps.
+    if positions is not None and (positions.dim() != 2 or positions.shape[0] != 1):
+        return None
+    return positions
+
+
 def _fused_short_convolution_forward(fallback):
     """The fused convolution for a full-sequence forward of a frozen, bias-free convolution on CUDA, its taps stopped at
     document starts as ``fallback``'s are; ``fallback`` otherwise (a KV cache, a trained weight, the CPU)."""
@@ -273,12 +284,7 @@ def _fused_short_convolution_forward(fallback):
                 cache_offset=cache_offset,
                 **kwargs,
             )
-        _layer_crossing_taps(self, hidden_states)  # raises on a batch whose rows the taps cannot tell apart
-        positions = getattr(self, "document_positions", None)
-        # Several position rows never restart inside a row (checked above), so the row index alone bounds the taps.
-        if positions is not None and (positions.dim() != 2 or positions.shape[0] != 1):
-            positions = None
-        return short_convolution(hidden_states, weight.squeeze(1), positions, conv_mask)
+        return short_convolution(hidden_states, weight.squeeze(1), _kernel_positions(self, hidden_states), conv_mask)
 
     return forward
 
@@ -318,6 +324,36 @@ def _dynamic_short_convolution_forward(upstream):
         windows = windows.reshape(batch_size, seq_len, self.num_heads, -1, kernel_size)
         out = (windows * weights).sum(-1).reshape(batch_size, seq_len, hidden_size)
         return ((out + residual) / math.sqrt(2 * kernel_size + 1)).to(input_dtype)
+
+    return forward
+
+
+def _fused_dynamic_short_convolution_forward(fallback):
+    """The fused dynamic convolution for a full-sequence forward with a frozen static weight on CUDA, its taps stopped
+    at document starts as ``fallback``'s are; ``fallback`` otherwise (a KV cache, a trained static weight, the CPU)."""
+
+    @takes_legacy_cache_names
+    def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+        fusable = (
+            cache is None
+            and hidden_states.is_cuda
+            and not self.static_weight.requires_grad
+            and (conv_mask is None or conv_mask.dim() == 2)
+        )
+        if not fusable:
+            return fallback(
+                self,
+                hidden_states,
+                dynamic_input,
+                cache=cache,
+                conv_mask=conv_mask,
+                cache_offset=cache_offset,
+                **kwargs,
+            )
+        positions = _kernel_positions(self, hidden_states)
+        batch_size, seq_len, _ = hidden_states.shape
+        dynamic = self.weight_proj(dynamic_input).float().view(batch_size, seq_len, self.num_heads, -1)
+        return dynamic_short_convolution(hidden_states, self.static_weight, dynamic, positions, conv_mask)
 
     return forward
 
@@ -405,7 +441,10 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         _fused_short_convolution_forward(_short_convolution_forward(upstream["short_convolution"])),
     )
     patch_layer_forward(
-        cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
+        cls("DynamicShortConvolution"),
+        _fused_dynamic_short_convolution_forward(
+            _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
+        ),
     )
     for name in decoder_layers:
         layer = cls(name)

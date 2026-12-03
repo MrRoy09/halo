@@ -1,7 +1,9 @@
-"""Inkling 2's static short convolution, ``(depthwise_causal_conv(x) + x) / sqrt(K + 1)`` over ``[batch, seq, hidden]``,
-as one Triton kernel per direction that reads the activations in place. A tap at lag ``l`` reads token ``t - l`` only
+"""Inkling 2's short convolutions over ``[batch, seq, hidden]``, as one Triton kernel per direction that reads the
+activations in place: the static ``(depthwise_causal_conv(x) + x) / sqrt(K + 1)``, which rounds through its weight's
+dtype as ``F.conv1d`` at that dtype does, and the dynamic one of the keys and values, whose tap at lag ``l`` weighs
+``static[l] + dynamic[t, head, l]`` in fp32, over ``/ sqrt(2K + 1)``. A tap at lag ``l`` reads token ``t - l`` only
 while ``t >= l`` and, given document positions, while the token's position is at least ``l``: it never crosses into
-the previous packed document. The convolution rounds through its weight's dtype as ``F.conv1d`` at that dtype does."""
+the previous packed document."""
 
 from __future__ import annotations
 
@@ -14,6 +16,8 @@ import triton.language as tl
 # Channels per program, and tokens per program.
 _BLOCK_C = 256
 _TOKENS = 4
+# Tokens per program of the dynamic convolution, whose program spans one head's channels.
+_DYNAMIC_TOKENS = 16
 
 
 def short_convolution_eager(
@@ -175,3 +179,156 @@ def short_convolution(
             "short_convolution computes no weight gradient; run the module's own forward for a trained weight"
         )
     return _ShortConvolution.apply(x, weight, positions, None if mask is None else mask.float().contiguous())
+
+
+@triton.jit(do_not_specialize=["seq"])
+def _dynamic_fwd_kernel(
+    x_ptr,
+    static_ptr,
+    dynamic_ptr,
+    positions_ptr,
+    mask_ptr,
+    out_ptr,
+    seq,
+    stride_pb,
+    denominator,
+    HIDDEN: tl.constexpr,
+    HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    K: tl.constexpr,
+    HAS_POSITIONS: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    b, h = tl.program_id(2).to(tl.int64), tl.program_id(1)
+    t = tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
+    d = tl.arange(0, BLOCK_D)
+    cols = (h * HEAD_DIM + d)[None, :]
+    d_in = (d < HEAD_DIM)[None, :]
+    t_in = t < seq
+    acc = tl.zeros((BLOCK_T, BLOCK_D), dtype=tl.float32)
+    for lag in tl.static_range(K):
+        valid = _tap_valid(positions_ptr, b, t, seq, lag, stride_pb, HAS_POSITIONS)
+        src = tl.load(x_ptr + (b * seq + t - lag)[:, None] * HIDDEN + cols, mask=valid[:, None] & d_in, other=0.0)
+        src = src.to(tl.float32)
+        if HAS_MASK:
+            src = src * tl.load(mask_ptr + b * seq + t - lag, mask=valid, other=0.0)[:, None]
+        static = tl.load(static_ptr + lag * HIDDEN + cols, mask=d_in, other=0.0).to(tl.float32)
+        dynamic = tl.load(dynamic_ptr + ((b * seq + t) * HEADS + h) * K + lag, mask=t_in, other=0.0)
+        acc += src * (static + dynamic[:, None])
+    rows = (b * seq + t)[:, None] * HIDDEN + cols
+    x = tl.load(x_ptr + rows, mask=t_in[:, None] & d_in, other=0.0).to(tl.float32)
+    tl.store(out_ptr + rows, (acc + x) / denominator, mask=t_in[:, None] & d_in)
+
+
+@triton.jit(do_not_specialize=["seq"])
+def _dynamic_bwd_kernel(
+    dout_ptr,
+    x_ptr,
+    static_ptr,
+    dynamic_ptr,
+    positions_ptr,
+    mask_ptr,
+    dx_ptr,
+    ddynamic_ptr,
+    seq,
+    stride_pb,
+    denominator,
+    HIDDEN: tl.constexpr,
+    HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    K: tl.constexpr,
+    HAS_POSITIONS: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    # With g = dout / denominator: dx[u] = g[u] + mask[u] * sum_l g[u + l] * (static[l] + dynamic[u + l, l]) over the
+    # taps that read u, and ddynamic[u, l] = sum over the head's channels of g[u] * mask[u - l] * x[u - l].
+    b, h = tl.program_id(2).to(tl.int64), tl.program_id(1)
+    u = tl.program_id(0).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
+    d = tl.arange(0, BLOCK_D)
+    cols = (h * HEAD_DIM + d)[None, :]
+    d_in = (d < HEAD_DIM)[None, :]
+    u_in = u < seq
+    g_u = tl.load(dout_ptr + (b * seq + u)[:, None] * HIDDEN + cols, mask=u_in[:, None] & d_in, other=0.0)
+    g_u = g_u.to(tl.float32) / denominator
+    through = tl.zeros((BLOCK_T, BLOCK_D), dtype=tl.float32)
+    for lag in tl.static_range(K):
+        t = u + lag
+        reads_u = _tap_valid(positions_ptr, b, t, seq, lag, stride_pb, HAS_POSITIONS)
+        g_t = tl.load(dout_ptr + (b * seq + t)[:, None] * HIDDEN + cols, mask=reads_u[:, None] & d_in, other=0.0)
+        static = tl.load(static_ptr + lag * HIDDEN + cols, mask=d_in, other=0.0).to(tl.float32)
+        dynamic = tl.load(dynamic_ptr + ((b * seq + t) * HEADS + h) * K + lag, mask=reads_u, other=0.0)
+        through += (g_t.to(tl.float32) / denominator) * (static + dynamic[:, None])
+        valid = _tap_valid(positions_ptr, b, u, seq, lag, stride_pb, HAS_POSITIONS)
+        src = tl.load(x_ptr + (b * seq + u - lag)[:, None] * HIDDEN + cols, mask=valid[:, None] & d_in, other=0.0)
+        src = src.to(tl.float32)
+        if HAS_MASK:
+            src = src * tl.load(mask_ptr + b * seq + u - lag, mask=valid, other=0.0)[:, None]
+        tl.store(ddynamic_ptr + ((b * seq + u) * HEADS + h) * K + lag, tl.sum(g_u * src, 1), mask=u_in)
+    if HAS_MASK:
+        through = through * tl.load(mask_ptr + b * seq + u, mask=u_in, other=0.0)[:, None]
+    tl.store(dx_ptr + (b * seq + u)[:, None] * HIDDEN + cols, g_u + through, mask=u_in[:, None] & d_in)
+
+
+class _DynamicShortConvolution(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, static, dynamic, positions, mask):
+        x, dynamic = x.contiguous(), dynamic.contiguous()
+        batch, seq, hidden = x.shape
+        heads, kernel_size = dynamic.shape[-2:]
+        static = static.contiguous()
+        out = torch.empty_like(x)
+        args = (
+            0 if positions is None or positions.shape[0] == 1 else positions.stride(0),
+            math.sqrt(2 * kernel_size + 1),
+        )
+        flags = {
+            "HIDDEN": hidden,
+            "HEADS": heads,
+            "HEAD_DIM": hidden // heads,
+            "K": kernel_size,
+            "HAS_POSITIONS": positions is not None,
+            "HAS_MASK": mask is not None,
+            "BLOCK_D": triton.next_power_of_2(hidden // heads),
+            "BLOCK_T": _DYNAMIC_TOKENS,
+        }
+        grid = (triton.cdiv(seq, _DYNAMIC_TOKENS), heads, batch)
+        if x.numel():
+            _dynamic_fwd_kernel[grid](x, static, dynamic, positions, mask, out, seq, *args, **flags)
+        ctx.save_for_backward(x, static, dynamic, positions, mask)
+        ctx.args, ctx.flags, ctx.grid = args, flags, grid
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        x, static, dynamic, positions, mask = ctx.saved_tensors
+        grad_out = grad_out.contiguous()
+        dx, ddynamic = torch.empty_like(x), torch.empty_like(dynamic)
+        if x.numel():
+            _dynamic_bwd_kernel[ctx.grid](
+                grad_out, x, static, dynamic, positions, mask, dx, ddynamic, x.shape[1], *ctx.args, **ctx.flags
+            )
+        return dx, None, ddynamic, None, None
+
+
+def dynamic_short_convolution(
+    x: torch.Tensor,
+    static: torch.Tensor,
+    dynamic: torch.Tensor,
+    positions: torch.Tensor | None,
+    mask: torch.Tensor | None,
+) -> torch.Tensor:
+    """The fused dynamic convolution of CUDA ``x`` ``[batch, seq, hidden]``: tap ``l`` of token ``t`` in head ``h``
+    weighs ``static[l, channel] + dynamic[b, t, h, l]``, with a frozen ``static`` ``[K, hidden]`` and an fp32
+    ``dynamic`` ``[batch, seq, heads, K]``. It computes no ``static`` gradient, and raises on one that trains."""
+    if static.requires_grad:
+        raise ValueError(
+            "dynamic_short_convolution computes no static-weight gradient; run the module's own forward for a trained "
+            "static weight"
+        )
+    return _DynamicShortConvolution.apply(
+        x, static, dynamic.float(), positions, None if mask is None else mask.float().contiguous()
+    )
