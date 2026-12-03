@@ -1,6 +1,7 @@
 """Inkling 2's softcapped SwiGLU, ``softcap(gate, a) * sigmoid(gate) * softcap(up, b)`` in fp32 and cast back, as one
 Triton kernel per direction over row-strided ``gate`` and ``up``, so the expert path's ``[gate | up]`` halves are read
-in place."""
+in place. Each program takes a rows-by-columns tile; a column block that divides the width, as 128 does Inkling 2's 1152,
+leaves no lane masked off and lets the loads vectorize."""
 
 from __future__ import annotations
 
@@ -11,8 +12,10 @@ from triton.language.extra.libdevice import tanh
 
 from halo.kernels.fused_glu import fused_glu_enabled
 
-# Rows per program; the whole expert width is one block.
-_ROWS = 4
+# The tile and warps were the fastest of 24 at Inkling 2's expert shape, within 1% in both directions.
+_BLOCK_ROWS = 8
+_BLOCK_COLS = 128
+_WARPS = 4
 
 
 def softcapped_glu_eager(gate: torch.Tensor, up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
@@ -27,23 +30,23 @@ def _fwd_kernel(
     up_ptr,
     out_ptr,
     n_rows,
-    width,
     stride_gate,
     stride_up,
     gate_cap,
     up_cap,
-    BLOCK: tl.constexpr,
-    ROWS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_C: tl.constexpr,
 ):
-    row0 = tl.program_id(0).to(tl.int64) * ROWS
-    cols = tl.arange(0, BLOCK)
-    for r in tl.static_range(ROWS):
-        row = row0 + r
-        mask = (cols < width) & (row < n_rows)
-        g = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
-        u = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
-        out = tanh(g / gate_cap) * gate_cap * tl.sigmoid(g) * (tanh(u / up_cap) * up_cap)
-        tl.store(out_ptr + row * width + cols, out, mask=mask)
+    rows = (tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R))[:, None]
+    cols = (tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C))[None, :]
+    mask = rows < n_rows
+    if WIDTH % BLOCK_C != 0:
+        mask = mask & (cols < WIDTH)
+    g = tl.load(gate_ptr + rows * stride_gate + cols, mask=mask).to(tl.float32)
+    u = tl.load(up_ptr + rows * stride_up + cols, mask=mask).to(tl.float32)
+    out = tanh(g / gate_cap) * gate_cap * tl.sigmoid(g) * (tanh(u / up_cap) * up_cap)
+    tl.store(out_ptr + rows * WIDTH + cols, out, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -54,29 +57,29 @@ def _bwd_kernel(
     dgate_ptr,
     dup_ptr,
     n_rows,
-    width,
     stride_gate,
     stride_up,
     gate_cap,
     up_cap,
-    BLOCK: tl.constexpr,
-    ROWS: tl.constexpr,
+    WIDTH: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_C: tl.constexpr,
 ):
-    row0 = tl.program_id(0).to(tl.int64) * ROWS
-    cols = tl.arange(0, BLOCK)
-    for r in tl.static_range(ROWS):
-        row = row0 + r
-        mask = (cols < width) & (row < n_rows)
-        g = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
-        u = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
-        dout = tl.load(dout_ptr + row * width + cols, mask=mask).to(tl.float32)
-        tg, tu, s = tanh(g / gate_cap), tanh(u / up_cap), tl.sigmoid(g)
-        gate_term, up_term = tg * gate_cap * s, tu * up_cap
-        # d softcap(x, c)/dx = 1 - tanh(x/c)^2; d sigmoid/dx = s(1 - s).
-        dgate = dout * up_term * ((1.0 - tg * tg) * s + tg * gate_cap * s * (1.0 - s))
-        dup = dout * gate_term * (1.0 - tu * tu)
-        tl.store(dgate_ptr + row * width + cols, dgate, mask=mask)
-        tl.store(dup_ptr + row * width + cols, dup, mask=mask)
+    rows = (tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R))[:, None]
+    cols = (tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C))[None, :]
+    mask = rows < n_rows
+    if WIDTH % BLOCK_C != 0:
+        mask = mask & (cols < WIDTH)
+    g = tl.load(gate_ptr + rows * stride_gate + cols, mask=mask).to(tl.float32)
+    u = tl.load(up_ptr + rows * stride_up + cols, mask=mask).to(tl.float32)
+    dout = tl.load(dout_ptr + rows * WIDTH + cols, mask=mask).to(tl.float32)
+    tg, tu, s = tanh(g / gate_cap), tanh(u / up_cap), tl.sigmoid(g)
+    gate_term, up_term = tg * gate_cap * s, tu * up_cap
+    # d softcap(x, c)/dx = 1 - tanh(x/c)^2; d sigmoid/dx = s(1 - s).
+    dgate = dout * up_term * ((1.0 - tg * tg) * s + tg * gate_cap * s * (1.0 - s))
+    dup = dout * gate_term * (1.0 - tu * tu)
+    tl.store(dgate_ptr + rows * WIDTH + cols, dgate, mask=mask)
+    tl.store(dup_ptr + rows * WIDTH + cols, dup, mask=mask)
 
 
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
@@ -87,17 +90,18 @@ def _as_rows(t: torch.Tensor) -> torch.Tensor:
 
 def _launch(kernel, gate: torch.Tensor, up: torch.Tensor, *buffers: torch.Tensor, caps: tuple[float, float]) -> None:
     n_rows, width = gate.shape
-    kernel[(triton.cdiv(n_rows, _ROWS),)](
+    kernel[(triton.cdiv(n_rows, _BLOCK_ROWS), triton.cdiv(width, _BLOCK_COLS))](
         gate,
         up,
         *buffers,
         n_rows,
-        width,
         gate.stride(0),
         up.stride(0),
         *caps,
-        BLOCK=triton.next_power_of_2(width),
-        ROWS=_ROWS,
+        WIDTH=width,
+        BLOCK_R=_BLOCK_ROWS,
+        BLOCK_C=_BLOCK_COLS,
+        num_warps=_WARPS,
     )
 
 

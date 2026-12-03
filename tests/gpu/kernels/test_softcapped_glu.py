@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import torch
 
-from halo.kernels.softcapped_glu import softcapped_glu
+from halo.kernels.softcapped_glu import softcapped_glu, softcapped_glu_eager
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules
 from tests.common.harness import gpu_test_main, record_check
@@ -55,6 +55,14 @@ def test_the_caps_are_not_swapped():
     assert max_abs_rel_err(softcapped_glu(gate, up, 4.0, 25.0), softcapped_glu(gate, up, 25.0, 4.0)) > 0.1
 
 
+def test_a_width_off_the_column_block_is_the_eager_one():
+    """At 1000 columns the last column block is partly masked off."""
+    gate_up = torch.randn(333, 2000, device="cuda") * 30
+    gate, up = gate_up.chunk(2, dim=-1)
+    rel = max_abs_rel_err(softcapped_glu(gate, up, 4.0, 25.0), softcapped_glu_eager(gate, up, 4.0, 25.0))
+    assert rel < 1e-4, f"rel {rel:.2e}"
+
+
 @gpu_test_main(exact_world_size=1, prefix="softcapped_glu", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -69,6 +77,7 @@ def run(ctx) -> dict:
                 ),
             )
     record_check(checks, "caps_are_not_swapped", test_the_caps_are_not_swapped)
+    record_check(checks, "width_off_the_column_block", test_a_width_off_the_column_block_is_the_eager_one)
     return {"checks": checks}
 
 
