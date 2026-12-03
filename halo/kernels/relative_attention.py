@@ -2,7 +2,8 @@
 (its document's start or its sliding window's edge), plus a relative bias read at its compact
 ``[batch, heads, q_len, extent]`` size (none at or past ``extent``) and a per-query sink logit of value zero. One
 forward kernel and two backward kernels (dq with the bias gradient, dk/dv with each group's query heads summed in the
-program), so no atomics. Each key tile is walked in reverse, which makes a query row's bias reads contiguous."""
+program), so no atomics. The kernels read the bias from a skewed copy in which each tile's entries form a rectangle, so
+the reads need no per-entry mask and vectorize."""
 
 from __future__ import annotations
 
@@ -15,6 +16,8 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 _FWD = {"BLOCK_M": 128, "BLOCK_N": 128, "num_warps": 8, "num_stages": 2}
 _DQ = {"BLOCK_M": 128, "BLOCK_N": 128, "num_warps": 8, "num_stages": 1}
 _DKV = {"BLOCK_M": 64, "BLOCK_N": 128, "num_warps": 8, "num_stages": 2}
+# Columns past distance zero in each skewed row: a tile's keys reach at most this far past its first query.
+_DIAG_PAD = max(_FWD["BLOCK_M"], _DQ["BLOCK_M"], _DKV["BLOCK_N"])
 
 
 # Scores run in base 2: exp2 is the hardware's exponential, and the scale folds into one multiply.
@@ -31,8 +34,11 @@ def _score_tile(
     s = tl.dot(q, tl.trans(k)) * qk_scale
     dist = offs_m[:, None] - offs_n[None, :]
     if k0 + BLOCK_N - 1 > q0 - EXTENT:
-        near = (dist >= 0) & (dist < EXTENT) & m_in[:, None]
-        s += tl.load(pb_rows + dist, mask=near, other=0.0).to(tl.float32) * _LOG2E
+        if k0 + EXTENT > q0 + BLOCK_M - 1:
+            bias = tl.load(pb_rows + offs_n[None, :], mask=m_in[:, None], other=0.0)
+        else:
+            bias = tl.load(pb_rows + offs_n[None, :], mask=(dist < EXTENT) & m_in[:, None], other=0.0)
+        s += bias.to(tl.float32) * _LOG2E
     if (k0 + BLOCK_N > q0 + 1) | (k0 < first_last) | (k0 + BLOCK_N > T) | (q0 + BLOCK_M > T) | HAS_PADDING:
         keep = (dist >= 0) & (offs_n[None, :] >= first[:, None]) & (offs_n[None, :] < T)
         if HAS_PADDING:
@@ -46,9 +52,9 @@ def _score_tile(
 @triton.jit(do_not_specialize=["T", "s_sb", "s_sh", "s_st"])
 def _attn_fwd(
     Q, K_DESC, V_DESC, PB, SINK, FIRST, VALID, OUT, LSE,
-    s_qb, s_qh, s_qt, s_kb, s_kh, s_kt, s_pb, s_ph, s_pt, s_sb, s_sh, s_st, s_ob, s_ot, s_oh,
+    s_qb, s_qh, s_qt, s_kb, s_kh, s_kt, s_pb, s_ph, s_sb, s_sh, s_st, s_ob, s_ot, s_oh,
     T, n_heads, scale,
-    GROUP: tl.constexpr, D: tl.constexpr, EXTENT: tl.constexpr, HAS_PADDING: tl.constexpr,
+    GROUP: tl.constexpr, D: tl.constexpr, EXTENT: tl.constexpr, DIAG: tl.constexpr, HAS_PADDING: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):  # fmt: skip
     pid_m, pid_bh = tl.program_id(0), tl.program_id(1)
@@ -63,7 +69,7 @@ def _attn_fwd(
     kv_lo = (tl.load(FIRST + b * T + q0) // BLOCK_N) * BLOCK_N
     kv_hi = tl.minimum(q0 + BLOCK_M, T)
     kv_row = b * (n_heads // GROUP) + h // GROUP
-    pb_rows = PB + b.to(tl.int64) * s_pb + h * s_ph + offs_m[:, None].to(tl.int64) * s_pt
+    pb_rows = PB + b.to(tl.int64) * s_pb + h.to(tl.int64) * s_ph + offs_m[:, None].to(tl.int64) * DIAG + EXTENT
     qk_scale = scale * _LOG2E
 
     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
@@ -101,9 +107,9 @@ def _attn_fwd(
 @triton.jit(do_not_specialize=["T"])
 def _attn_bwd_dq(
     Q, K_DESC, V_DESC, PB, FIRST, VALID, DO, LSE, DELTA, DQ, DPB,
-    s_qb, s_qh, s_qt, s_kb, s_kh, s_kt, s_pb, s_ph, s_pt, s_ob, s_ot, s_oh,
+    s_qb, s_qh, s_qt, s_kb, s_kh, s_kt, s_pb, s_ph, s_ob, s_ot, s_oh,
     T, n_heads, scale,
-    GROUP: tl.constexpr, D: tl.constexpr, EXTENT: tl.constexpr, HAS_PADDING: tl.constexpr,
+    GROUP: tl.constexpr, D: tl.constexpr, EXTENT: tl.constexpr, DIAG: tl.constexpr, HAS_PADDING: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):  # fmt: skip
     pid_m, pid_bh = tl.program_id(0), tl.program_id(1)
@@ -122,7 +128,7 @@ def _attn_bwd_dq(
     kv_lo = (tl.load(FIRST + b * T + q0) // BLOCK_N) * BLOCK_N
     kv_hi = tl.minimum(q0 + BLOCK_M, T)
     kv_row = b * (n_heads // GROUP) + h // GROUP
-    row_off = b.to(tl.int64) * s_pb + h * s_ph + offs_m[:, None].to(tl.int64) * s_pt
+    row_off = b.to(tl.int64) * s_pb + h.to(tl.int64) * s_ph + offs_m[:, None].to(tl.int64) * DIAG + EXTENT
     qk_scale = scale * _LOG2E
 
     dq = tl.zeros([BLOCK_M, D], tl.float32)
@@ -139,9 +145,11 @@ def _attn_bwd_dq(
         ds = p * (dp - delta[:, None])
         # Each (query, distance) is one score's: the bias gradient is that score's gradient, stored once.
         if k0 + BLOCK_N - 1 > q0 - EXTENT:
-            dist = offs_m[:, None] - offs_n[None, :]
-            near = (dist >= 0) & (dist < EXTENT) & m_in[:, None]
-            tl.store(DPB + row_off + dist, ds.to(DPB.dtype.element_ty), mask=near)
+            if k0 + EXTENT > q0 + BLOCK_M - 1:
+                tl.store(DPB + row_off + offs_n[None, :], ds.to(DPB.dtype.element_ty), mask=m_in[:, None])
+            else:
+                near = (offs_m[:, None] - offs_n[None, :] < EXTENT) & m_in[:, None]
+                tl.store(DPB + row_off + offs_n[None, :], ds.to(DPB.dtype.element_ty), mask=near)
         dq = tl.dot(ds.to(k.dtype), k, dq)
     tl.store(DQ + q_off, (dq * scale).to(DQ.dtype.element_ty), mask=m_in[:, None])
 
@@ -149,9 +157,9 @@ def _attn_bwd_dq(
 @triton.jit(do_not_specialize=["T", "n_kv_tiles"])
 def _attn_bwd_dkdv(
     Q_DESC, K, V, PB, FIRST, VALID, DO_DESC, LSE, DELTA, Q_END, DK, DV,
-    s_qb, s_qh, s_qt, s_kb, s_kh, s_kt, s_pb, s_ph, s_pt, s_ob, s_ot, s_oh,
+    s_qb, s_qh, s_qt, s_kb, s_kh, s_kt, s_pb, s_ph, s_ob, s_ot, s_oh,
     T, n_heads, n_kv_heads, n_kv_tiles, scale,
-    GROUP: tl.constexpr, D: tl.constexpr, EXTENT: tl.constexpr, HAS_PADDING: tl.constexpr,
+    GROUP: tl.constexpr, D: tl.constexpr, EXTENT: tl.constexpr, DIAG: tl.constexpr, HAS_PADDING: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
 ):  # fmt: skip
     pid_n, pid_bg = tl.program_id(0), tl.program_id(1)
@@ -173,7 +181,7 @@ def _attn_bwd_dkdv(
     dv = tl.zeros([BLOCK_N, D], tl.float32)
     for hh in range(GROUP):
         h = g * GROUP + hh
-        pb_head = PB + b.to(tl.int64) * s_pb + h * s_ph
+        pb_head = PB + b.to(tl.int64) * s_pb + h.to(tl.int64) * s_ph + EXTENT
         for m0 in range(q_lo, q_hi, BLOCK_M):
             offs_m = m0 + tl.arange(0, BLOCK_M)
             m_in = offs_m < T
@@ -184,11 +192,12 @@ def _attn_bwd_dkdv(
             s_t = tl.dot(k, tl.trans(q)) * qk_scale
             dist = offs_m[None, :] - offs_n[:, None]
             if m0 - (k0 + BLOCK_N - 1) < EXTENT:
-                near = (dist >= 0) & (dist < EXTENT) & m_in[None, :]
-                s_t += (
-                    tl.load(pb_head + offs_m[None, :].to(tl.int64) * s_pt + dist, mask=near, other=0.0).to(tl.float32)
-                    * _LOG2E
-                )
+                cols = pb_head + offs_m[None, :].to(tl.int64) * DIAG + offs_n[:, None]
+                if k0 + EXTENT > m0 + BLOCK_M - 1:
+                    bias = tl.load(cols, mask=m_in[None, :], other=0.0)
+                else:
+                    bias = tl.load(cols, mask=(dist < EXTENT) & m_in[None, :], other=0.0)
+                s_t += bias.to(tl.float32) * _LOG2E
             p_t = tl.exp2(s_t - lse[None, :])
             first_last = tl.load(FIRST + b * T + tl.minimum(m0 + BLOCK_M, T) - 1)
             if (k0 + BLOCK_N > m0 + 1) | (k0 < first_last) | (k0 + BLOCK_N > T) | (m0 + BLOCK_M > T) | HAS_PADDING:
@@ -205,6 +214,42 @@ def _attn_bwd_dkdv(
     tl.store(DV + kv_off, dv.to(DV.dtype.element_ty), mask=n_in[:, None])
 
 
+@triton.jit(do_not_specialize=["T"])
+def _move_bias(
+    COMPACT, SKEWED, FIRST, s_cb, s_ch, s_ct, s_kb, s_kh, T, n_heads,
+    EXTENT: tl.constexpr, DIAG: tl.constexpr, UNSKEW: tl.constexpr, BLOCK_T: tl.constexpr, BLOCK_E: tl.constexpr,
+):  # fmt: skip
+    """Copies the compact bias into the skewed layout, or with ``UNSKEW`` a skewed gradient back, zero where the key
+    precedes the query's first key, entries no kernel writes."""
+    pid_t, pid_bh = tl.program_id(0), tl.program_id(1)
+    b, h = pid_bh // n_heads, pid_bh % n_heads
+    offs_t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+    t_in = offs_t < T
+    compact = COMPACT + b.to(tl.int64) * s_cb + h.to(tl.int64) * s_ch + offs_t[:, None].to(tl.int64) * s_ct
+    skewed = (
+        SKEWED + b.to(tl.int64) * s_kb + h.to(tl.int64) * s_kh + offs_t[:, None].to(tl.int64) * (DIAG + 1) + EXTENT
+    )
+    first = tl.load(FIRST + b * T + offs_t, mask=t_in, other=0)
+    for e0 in range(0, EXTENT, BLOCK_E):
+        offs_e = e0 + tl.arange(0, BLOCK_E)
+        inside = t_in[:, None] & (offs_e < EXTENT)[None, :]
+        if UNSKEW:
+            reached = inside & (offs_t[:, None] - offs_e[None, :] >= first[:, None])
+            tl.store(
+                compact + offs_e[None, :], tl.load(skewed - offs_e[None, :], mask=reached, other=0.0), mask=inside
+            )
+        else:
+            tl.store(skewed - offs_e[None, :], tl.load(compact + offs_e[None, :], mask=inside), mask=inside)
+
+
+def _launch_move_bias(compact: torch.Tensor, skewed: torch.Tensor, first: torch.Tensor, unskew: bool) -> None:
+    batch, n_heads, length, extent = compact.shape
+    _move_bias[(triton.cdiv(length, 16), batch * n_heads)](
+        compact, skewed, first, *compact.stride()[:3], *skewed.stride()[:2], length, n_heads,
+        EXTENT=extent, DIAG=extent + _DIAG_PAD, UNSKEW=unskew, BLOCK_T=16, BLOCK_E=128,
+    )  # fmt: skip
+
+
 class _RelativeAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, query, key, value, position_bias, sinks, first, valid, scale):
@@ -216,43 +261,51 @@ class _RelativeAttention(torch.autograd.Function):
         out = torch.empty(batch, length, n_heads, head_dim, device=query.device, dtype=query.dtype)
         lse = torch.empty(batch, n_heads, length, device=query.device, dtype=torch.float32)
         has_padding = not bool(valid.all())
-        meta = {"GROUP": n_heads // n_kv_heads, "D": head_dim, "EXTENT": extent, "HAS_PADDING": has_padding}
+        meta = {
+            "GROUP": n_heads // n_kv_heads, "D": head_dim, "EXTENT": extent, "DIAG": extent + _DIAG_PAD,
+            "HAS_PADDING": has_padding,
+        }  # fmt: skip
+        # Row i of a head spans [i (DIAG + 1), (i + 1) (DIAG + 1)) and holds distance e at column extent - e, so query
+        # i's bias for key j sits at i DIAG + extent + j. Columns past distance zero stay unwritten: the kernels mask
+        # those scores with tl.where, which drops whatever they read.
+        row = extent + _DIAG_PAD + 1
+        skewed = torch.empty(
+            batch, n_heads, triton.cdiv(length * row, 16) * 16, device=query.device, dtype=position_bias.dtype
+        )
+        _launch_move_bias(position_bias, skewed, first, unskew=False)
         kv_block = [1, _FWD["BLOCK_N"], head_dim]
         k_desc = TensorDescriptor.from_tensor(key.view(-1, length, head_dim), kv_block)
         v_desc = TensorDescriptor.from_tensor(value.view(-1, length, head_dim), kv_block)
         _attn_fwd[(triton.cdiv(length, _FWD["BLOCK_M"]), batch * n_heads)](
-            query, k_desc, v_desc, position_bias, sinks, first, valid, out, lse,
-            *query.stride()[:3], *key.stride()[:3], *position_bias.stride()[:3], *sinks.stride(),
+            query, k_desc, v_desc, skewed, sinks, first, valid, out, lse,
+            *query.stride()[:3], *key.stride()[:3], *skewed.stride()[:2], *sinks.stride(),
             out.stride(0), out.stride(1), out.stride(2),
             length, n_heads, scale, **meta, **_FWD,
         )  # fmt: skip
-        ctx.save_for_backward(query, key, value, position_bias, sinks, first, valid, out, lse)
-        ctx.scale, ctx.meta = scale, meta
+        ctx.save_for_backward(query, key, value, skewed, sinks, first, valid, out, lse)
+        ctx.scale, ctx.meta, ctx.bias_layout = scale, meta, (position_bias.shape, position_bias.stride())
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
-        query, key, value, position_bias, sinks, first, valid, out, lse = ctx.saved_tensors
+        query, key, value, skewed, sinks, first, valid, out, lse = ctx.saved_tensors
         batch, n_heads, length, _ = query.shape
         n_kv_heads = key.shape[1]
         grad_out = grad_out.contiguous()
         delta = (grad_out.float() * out.float()).sum(-1).transpose(1, 2).contiguous()
         grad_sinks = (-torch.exp(sinks.float() - lse) * delta).to(sinks.dtype).unsqueeze(-1)
         grad_q, grad_k, grad_v = torch.empty_like(query), torch.empty_like(key), torch.empty_like(value)
-        # Unwritten entries (beyond each query's reach) are zero.
-        grad_bias = torch.zeros_like(position_bias)
+        grad_skewed = torch.empty_like(skewed)
         strides = (
-            *query.stride()[:3], *key.stride()[:3], *grad_bias.stride()[:3],
+            *query.stride()[:3], *key.stride()[:3], *skewed.stride()[:2],
             grad_out.stride(0), grad_out.stride(1), grad_out.stride(2),
         )  # fmt: skip
-        if grad_bias.stride() != position_bias.stride():
-            raise ValueError("the bias gradient must share the bias's strides, which both kernels index with")
         head_dim = query.shape[-1]
         dq_block = [1, _DQ["BLOCK_N"], head_dim]
         k_desc = TensorDescriptor.from_tensor(key.view(-1, length, head_dim), dq_block)
         v_desc = TensorDescriptor.from_tensor(value.view(-1, length, head_dim), dq_block)
         _attn_bwd_dq[(triton.cdiv(length, _DQ["BLOCK_M"]), batch * n_heads)](
-            query, k_desc, v_desc, position_bias, first, valid, grad_out, lse, delta, grad_q, grad_bias,
+            query, k_desc, v_desc, skewed, first, valid, grad_out, lse, delta, grad_q, grad_skewed,
             *strides, length, n_heads, ctx.scale, **ctx.meta, **_DQ,
         )  # fmt: skip
         # The queries that reach each key tile end at the first query whose first key lies past the tile.
@@ -263,9 +316,11 @@ class _RelativeAttention(torch.autograd.Function):
         q_desc = TensorDescriptor.from_tensor(query.view(-1, length, head_dim), dkv_block)
         do_desc = TensorDescriptor.from_tensor(grad_out.view(batch, length, -1), dkv_block)
         _attn_bwd_dkdv[(n_kv_tiles, batch * n_kv_heads)](
-            q_desc, key, value, position_bias, first, valid, do_desc, lse, delta, q_end, grad_k, grad_v,
+            q_desc, key, value, skewed, first, valid, do_desc, lse, delta, q_end, grad_k, grad_v,
             *strides, length, n_heads, n_kv_heads, n_kv_tiles, ctx.scale, **ctx.meta, **_DKV,
         )  # fmt: skip
+        grad_bias = torch.empty_strided(*ctx.bias_layout, device=skewed.device, dtype=skewed.dtype)
+        _launch_move_bias(grad_bias, grad_skewed, first, unskew=True)
         return grad_q, grad_k, grad_v, grad_bias, grad_sinks, None, None, None
 
 
