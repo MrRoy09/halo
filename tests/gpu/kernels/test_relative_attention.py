@@ -52,7 +52,7 @@ def test_the_kernel_is_the_reference(case):
         window = extent = 200
     elif case == "packed":
         position_ids = torch.cat([torch.arange(5), torch.arange(300), torch.arange(length - 305)])[None]
-    elif case == "batch_padding":
+    elif case in ("batch_padding", "projection_layout"):
         batch = 2
         position_ids = position_ids.expand(2, -1)
     elif case == "short":
@@ -66,11 +66,14 @@ def test_the_kernel_is_the_reference(case):
     def rand(*shape, scale=1.0):
         return (torch.randn(*shape, device="cuda") * scale).to(torch.bfloat16)
 
-    query, key, value = (
-        rand(batch, HEADS, length, HEAD_DIM),
-        rand(batch, KV_HEADS, length, HEAD_DIM),
-        rand(batch, KV_HEADS, length, HEAD_DIM),
-    )
+    if case == "projection_layout":  # the transposed [batch, length, heads, dim] views the layers hand over
+        query, key, value = (rand(batch, length, h, HEAD_DIM).transpose(1, 2) for h in (HEADS, KV_HEADS, KV_HEADS))
+    else:
+        query, key, value = (
+            rand(batch, HEADS, length, HEAD_DIM),
+            rand(batch, KV_HEADS, length, HEAD_DIM),
+            rand(batch, KV_HEADS, length, HEAD_DIM),
+        )
     # Laid out as the relative-logits patch emits it: [batch, q_len, heads, extent] seen as [batch, heads, ...].
     bias = rand(batch, length, HEADS, extent, scale=2.0).transpose(1, 2)
     sinks = rand(batch, HEADS, length, 1, scale=2.0)
@@ -89,7 +92,7 @@ def test_the_kernel_is_the_reference(case):
 @gpu_test_main(exact_world_size=1, prefix="relative_attention", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
-    for case in ("full", "sliding", "packed", "batch_padding", "short"):
+    for case in ("full", "sliding", "packed", "batch_padding", "projection_layout", "short"):
         record_check(checks, f"kernel_is_reference[{case}]", lambda c=case: test_the_kernel_is_the_reference(c))
     return {"checks": checks}
 

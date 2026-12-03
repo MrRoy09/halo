@@ -3,7 +3,8 @@
 ``[batch, heads, q_len, extent]`` size (none at or past ``extent``) and a per-query sink logit of value zero. One
 forward kernel and two backward kernels (dq with the bias gradient, dk/dv with each group's query heads summed in the
 program), so no atomics. The kernels read the bias from a skewed copy in which each tile's entries form a rectangle, so
-the reads need no per-entry mask and vectorize."""
+the reads need no per-entry mask and vectorize. Queries, keys and values are read in the ``[batch, length, heads, dim]``
+layout the projections emit, so the transposed views the layers hand over are never copied."""
 
 from __future__ import annotations
 
@@ -68,7 +69,7 @@ def _attn_fwd(
     first_last = tl.load(FIRST + b * T + tl.minimum(q0 + BLOCK_M, T) - 1)
     kv_lo = (tl.load(FIRST + b * T + q0) // BLOCK_N) * BLOCK_N
     kv_hi = tl.minimum(q0 + BLOCK_M, T)
-    kv_row = b * (n_heads // GROUP) + h // GROUP
+    kv_col = (h // GROUP) * D
     pb_rows = PB + b.to(tl.int64) * s_pb + h.to(tl.int64) * s_ph + offs_m[:, None].to(tl.int64) * DIAG + EXTENT
     qk_scale = scale * _LOG2E
 
@@ -77,7 +78,7 @@ def _attn_fwd(
     acc = tl.zeros([BLOCK_M, D], tl.float32)
     for k0 in range(kv_lo, kv_hi, BLOCK_N):
         offs_n = k0 + tl.arange(0, BLOCK_N)
-        k = K_DESC.load([kv_row, k0, 0]).reshape(BLOCK_N, D)
+        k = K_DESC.load([b, k0, kv_col]).reshape(BLOCK_N, D)
         s = _score_tile(
             q, k, pb_rows, first, VALID + b * T, offs_m, offs_n, m_in, q0, k0, first_last, T, qk_scale,
             EXTENT, BLOCK_M, BLOCK_N, HAS_PADDING,
@@ -87,7 +88,7 @@ def _attn_fwd(
         p = tl.exp2(s - m_safe[:, None])
         alpha = tl.exp2(m_i - m_safe)
         l_i = l_i * alpha + tl.sum(p, 1)
-        v = V_DESC.load([kv_row, k0, 0]).reshape(BLOCK_N, D)
+        v = V_DESC.load([b, k0, kv_col]).reshape(BLOCK_N, D)
         acc = tl.dot(p.to(v.dtype), v, acc * alpha[:, None])
         m_i = m_new
 
@@ -127,15 +128,15 @@ def _attn_bwd_dq(
     first_last = tl.load(FIRST + b * T + tl.minimum(q0 + BLOCK_M, T) - 1)
     kv_lo = (tl.load(FIRST + b * T + q0) // BLOCK_N) * BLOCK_N
     kv_hi = tl.minimum(q0 + BLOCK_M, T)
-    kv_row = b * (n_heads // GROUP) + h // GROUP
+    kv_col = (h // GROUP) * D
     row_off = b.to(tl.int64) * s_pb + h.to(tl.int64) * s_ph + offs_m[:, None].to(tl.int64) * DIAG + EXTENT
     qk_scale = scale * _LOG2E
 
     dq = tl.zeros([BLOCK_M, D], tl.float32)
     for k0 in range(kv_lo, kv_hi, BLOCK_N):
         offs_n = k0 + tl.arange(0, BLOCK_N)
-        k = K_DESC.load([kv_row, k0, 0]).reshape(BLOCK_N, D)
-        v = V_DESC.load([kv_row, k0, 0]).reshape(BLOCK_N, D)
+        k = K_DESC.load([b, k0, kv_col]).reshape(BLOCK_N, D)
+        v = V_DESC.load([b, k0, kv_col]).reshape(BLOCK_N, D)
         s = _score_tile(
             q, k, PB + row_off, first, VALID + b * T, offs_m, offs_n, m_in, q0, k0, first_last, T, qk_scale,
             EXTENT, BLOCK_M, BLOCK_N, HAS_PADDING,
@@ -185,7 +186,7 @@ def _attn_bwd_dkdv(
         for m0 in range(q_lo, q_hi, BLOCK_M):
             offs_m = m0 + tl.arange(0, BLOCK_M)
             m_in = offs_m < T
-            q = Q_DESC.load([b * n_heads + h, m0, 0]).reshape(BLOCK_M, D)
+            q = Q_DESC.load([b, m0, h * D]).reshape(BLOCK_M, D)
             do = DO_DESC.load([b, m0, h * D]).reshape(BLOCK_M, D)
             lse = tl.load(LSE + (b * n_heads + h) * T + offs_m, mask=m_in, other=0.0) * _LOG2E
             delta = tl.load(DELTA + (b * n_heads + h) * T + offs_m, mask=m_in, other=0.0)
@@ -212,6 +213,19 @@ def _attn_bwd_dkdv(
             dk = tl.dot(ds_t.to(q.dtype), q, dk)
     tl.store(DK + kv_off, (dk * scale).to(DK.dtype.element_ty), mask=n_in[:, None])
     tl.store(DV + kv_off, dv.to(DV.dtype.element_ty), mask=n_in[:, None])
+
+
+@triton.jit(do_not_specialize=["T"])
+def _attn_bwd_delta(DO, OUT, DELTA, T, n_heads, D: tl.constexpr, BLOCK_T: tl.constexpr):
+    """Each query's ``sum(dO * O)`` over the head dimension in fp32, from ``[B, T, H, D]`` rows into ``[B, H, T]``."""
+    pid_t, pid_bh = tl.program_id(0), tl.program_id(1)
+    b, h = pid_bh // n_heads, pid_bh % n_heads
+    offs_t = pid_t * BLOCK_T + tl.arange(0, BLOCK_T)
+    t_in = offs_t < T
+    off = ((b * T + offs_t[:, None]).to(tl.int64) * n_heads + h) * D + tl.arange(0, D)[None, :]
+    do = tl.load(DO + off, mask=t_in[:, None], other=0.0).to(tl.float32)
+    o = tl.load(OUT + off, mask=t_in[:, None], other=0.0).to(tl.float32)
+    tl.store(DELTA + pid_bh.to(tl.int64) * T + offs_t, tl.sum(do * o, 1), mask=t_in)
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -242,6 +256,11 @@ def _move_bias(
             tl.store(skewed - offs_e[None, :], tl.load(compact + offs_e[None, :], mask=inside), mask=inside)
 
 
+def _rows_by_length(t: torch.Tensor) -> torch.Tensor:
+    """``[B, heads, T, D]`` ``t`` as ``[B, T, heads * D]``: a view of the transposed layout, a copy of any other."""
+    return t.transpose(1, 2).contiguous().view(t.shape[0], t.shape[2], -1)
+
+
 def _launch_move_bias(compact: torch.Tensor, skewed: torch.Tensor, first: torch.Tensor, unskew: bool) -> None:
     batch, n_heads, length, extent = compact.shape
     _move_bias[(triton.cdiv(length, 16), batch * n_heads)](
@@ -255,7 +274,8 @@ class _RelativeAttention(torch.autograd.Function):
     def forward(ctx, query, key, value, position_bias, sinks, first, valid, scale):
         batch, n_heads, length, head_dim = query.shape
         n_kv_heads, extent = key.shape[1], position_bias.shape[-1]
-        query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
+        # The [B, T, H, D] layout the projections emit, of which the layers hand over transposed views.
+        query, key, value = (t.transpose(1, 2).contiguous().transpose(1, 2) for t in (query, key, value))
         # Contiguous, so its gradient, laid out alike, shares its strides.
         sinks = sinks.squeeze(-1).contiguous()
         out = torch.empty(batch, length, n_heads, head_dim, device=query.device, dtype=query.dtype)
@@ -274,8 +294,8 @@ class _RelativeAttention(torch.autograd.Function):
         )
         _launch_move_bias(position_bias, skewed, first, unskew=False)
         kv_block = [1, _FWD["BLOCK_N"], head_dim]
-        k_desc = TensorDescriptor.from_tensor(key.view(-1, length, head_dim), kv_block)
-        v_desc = TensorDescriptor.from_tensor(value.view(-1, length, head_dim), kv_block)
+        k_desc = TensorDescriptor.from_tensor(_rows_by_length(key), kv_block)
+        v_desc = TensorDescriptor.from_tensor(_rows_by_length(value), kv_block)
         _attn_fwd[(triton.cdiv(length, _FWD["BLOCK_M"]), batch * n_heads)](
             query, k_desc, v_desc, skewed, sinks, first, valid, out, lse,
             *query.stride()[:3], *key.stride()[:3], *skewed.stride()[:2], *sinks.stride(),
@@ -292,7 +312,10 @@ class _RelativeAttention(torch.autograd.Function):
         batch, n_heads, length, _ = query.shape
         n_kv_heads = key.shape[1]
         grad_out = grad_out.contiguous()
-        delta = (grad_out.float() * out.float()).sum(-1).transpose(1, 2).contiguous()
+        delta = torch.empty(batch, n_heads, length, device=out.device, dtype=torch.float32)
+        _attn_bwd_delta[(triton.cdiv(length, 64), batch * n_heads)](
+            grad_out, out, delta, length, n_heads, D=out.shape[-1], BLOCK_T=64
+        )
         grad_sinks = (-torch.exp(sinks.float() - lse) * delta).to(sinks.dtype).unsqueeze(-1)
         grad_q, grad_k, grad_v = torch.empty_like(query), torch.empty_like(key), torch.empty_like(value)
         grad_skewed = torch.empty_like(skewed)
@@ -302,8 +325,8 @@ class _RelativeAttention(torch.autograd.Function):
         )  # fmt: skip
         head_dim = query.shape[-1]
         dq_block = [1, _DQ["BLOCK_N"], head_dim]
-        k_desc = TensorDescriptor.from_tensor(key.view(-1, length, head_dim), dq_block)
-        v_desc = TensorDescriptor.from_tensor(value.view(-1, length, head_dim), dq_block)
+        k_desc = TensorDescriptor.from_tensor(_rows_by_length(key), dq_block)
+        v_desc = TensorDescriptor.from_tensor(_rows_by_length(value), dq_block)
         _attn_bwd_dq[(triton.cdiv(length, _DQ["BLOCK_M"]), batch * n_heads)](
             query, k_desc, v_desc, skewed, first, valid, grad_out, lse, delta, grad_q, grad_skewed,
             *strides, length, n_heads, ctx.scale, **ctx.meta, **_DQ,
@@ -313,7 +336,7 @@ class _RelativeAttention(torch.autograd.Function):
         tile_last = (torch.arange(n_kv_tiles, device=first.device, dtype=torch.int32) + 1) * _DKV["BLOCK_N"] - 1
         q_end = torch.searchsorted(first, tile_last.expand(batch, -1).contiguous(), right=True).to(torch.int32)
         dkv_block = [1, _DKV["BLOCK_M"], head_dim]
-        q_desc = TensorDescriptor.from_tensor(query.view(-1, length, head_dim), dkv_block)
+        q_desc = TensorDescriptor.from_tensor(_rows_by_length(query), dkv_block)
         do_desc = TensorDescriptor.from_tensor(grad_out.view(batch, length, -1), dkv_block)
         _attn_bwd_dkdv[(n_kv_tiles, batch * n_kv_heads)](
             q_desc, key, value, skewed, first, valid, do_desc, lse, delta, q_end, grad_k, grad_v,
