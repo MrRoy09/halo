@@ -52,7 +52,7 @@ def _compare(module, fused, eager, inputs, grad, tol, label):
         assert rel < tol, f"{label} tensor {i} rel {rel:.2e}"
 
 
-def test_the_message_gate_is_the_eager_one(weight_dtype, tol):
+def _message_gate(weight_dtype):
     torch.manual_seed(0)
     config = SimpleNamespace(hidden_size=HIDDEN, loop_gate_rank=RANK, rms_norm_eps=EPS)
     gate = Inkling2LoopMessageGate(config).cuda()
@@ -62,10 +62,32 @@ def test_the_message_gate_is_the_eager_one(weight_dtype, tol):
     gate.message_gate_proj.to(weight_dtype)
     for proj in (gate.forget_gate_proj, gate.message_gate_proj):
         torch.nn.init.normal_(proj.weight, std=0.3)  # logits wide enough to saturate the tanh
+    return gate
+
+
+def test_the_message_gate_is_the_eager_one(weight_dtype, tol):
+    gate = _message_gate(weight_dtype)
     hidden = torch.randn(3, 401, HIDDEN, device="cuda")
     message = torch.randn(3, 401, HIDDEN, device="cuda") * 5
     grad = torch.randn(3, 401, HIDDEN, device="cuda")
     _compare(gate, _message_gate_forward, _eager_message_gate, [hidden, message], grad, tol, f"gate {weight_dtype}")
+
+
+def test_a_message_unbound_from_the_stack_is_read_in_place():
+    """The decoder's messages are ``unbind(-2)`` views of one ``[..., 4, hidden]`` stack, rows 4 * hidden apart."""
+    gate = _message_gate(torch.float32)
+    hidden = torch.randn(3, 401, HIDDEN, device="cuda")
+    messages = torch.randn(3, 401, 4, HIDDEN, device="cuda") * 5
+    grad = torch.randn(3, 401, HIDDEN, device="cuda")
+    results = []
+    for forward in (_message_gate_forward, _eager_message_gate):
+        h, stack = hidden.clone().requires_grad_(True), messages.clone().requires_grad_(True)
+        out = forward(gate, h, stack.unbind(-2)[2])
+        out.backward(grad)
+        results.append((out.detach(), h.grad, stack.grad))
+    for name, g, w in zip(("out", "dhidden", "dmessages"), *results, strict=True):
+        rel = max_abs_rel_err(g, w)
+        assert rel < 2e-2, f"{name} rel {rel:.2e}"
 
 
 def test_the_output_projection_is_the_eager_one():
@@ -90,6 +112,7 @@ def run(ctx) -> dict:
             f"message_gate_is_eager[{weight_dtype}]",
             lambda d=weight_dtype, t=tol: test_the_message_gate_is_the_eager_one(d, t),
         )
+    record_check(checks, "strided_message_in_place", test_a_message_unbound_from_the_stack_is_read_in_place)
     record_check(checks, "output_projection_is_eager", test_the_output_projection_is_the_eager_one)
     return {"checks": checks}
 
