@@ -1,7 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document, and as fused kernels the block and message attention residuals, the
-head-vector L2 clips, the message gates, the attention output gate and the static short convolutions."""
+head-vector L2 clips, the message gates, the attention output gate and the static short convolutions; the LM head runs
+padded to an aligned vocabulary."""
 
 from __future__ import annotations
 
@@ -17,9 +18,11 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from halo.kernels.block_attention_residual import block_attention_residual
 from halo.kernels.l2_clip import l2_clip
 from halo.kernels.message_gate import gated_blend, normed_pair, sigmoid_gate
+from halo.kernels.padded_head import padded_head_logits
 from halo.kernels.short_convolution import short_convolution
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.head_transform import LINEAR_HEAD_FORWARD_ATTR
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -322,6 +325,30 @@ def _dynamic_short_convolution_forward(upstream):
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
+class _PaddedHead(nn.Linear):
+    """The bias-free head of Inkling 2's causal LMs, which upcast its logits to fp32 at once: it returns them in fp32,
+    computed over the 200,058-token vocabulary padded to a multiple of 8."""
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return padded_head_logits(hidden_states, self.weight)
+
+
+setattr(_PaddedHead, LINEAR_HEAD_FORWARD_ATTR, True)
+
+
+def _padded_head_init(upstream):
+    """The upstream ``__init__``, its ``lm_head`` then running as :class:`_PaddedHead` with the same parameters."""
+
+    @functools.wraps(upstream)
+    def __init__(self, *args, **kwargs):
+        upstream(self, *args, **kwargs)
+        if self.lm_head.bias is not None:
+            raise ValueError(f"{type(self).__name__}.lm_head carries a bias, which the padded head does not add.")
+        self.lm_head.__class__ = _PaddedHead
+
+    return __init__
+
+
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
     """One modeling module's copies of the Inkling 2 classes, ``prefix`` naming them (``Inkling2``, ``Inkling2Loop``)."""
 
@@ -383,6 +410,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+    for name in ("ForCausalLM", "ForConditionalGeneration"):
+        causal_lm = cls(name)
+        causal_lm.__init__ = _padded_head_init(causal_lm.__init__)
 
 
 def apply_inkling2_patches() -> None:

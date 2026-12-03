@@ -16,6 +16,10 @@ from halo.models.introspection.module_tree import hidden_state_backbone, module_
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.subclass_registry import build_class_claim_map
 
+# True on an nn.Linear subclass whose forward computes ``hidden @ weight.T + bias`` by another route or in another dtype,
+# so the hidden-state head paths may still contract the hidden states with its weight directly.
+LINEAR_HEAD_FORWARD_ATTR = "_computes_linear_head"
+
 
 @dataclass(frozen=True)
 class HeadTransform:
@@ -184,7 +188,8 @@ def _probe_logits(model_class: type, config, declared: HeadTransform) -> tuple[t
     head = shell.get_output_embeddings()
     if head is None:
         return None
-    if not isinstance(head, nn.Linear) or type(head).forward is not nn.Linear.forward:
+    linear_forward = type(head).forward is nn.Linear.forward or getattr(type(head), LINEAR_HEAD_FORWARD_ATTR, False)
+    if not isinstance(head, nn.Linear) or not linear_forward:
         raise ValueError(
             f"{model_class.__name__}'s output embedding is a {type(head).__name__}, not a plain "
             f"nn.Linear; the hidden-state head paths compute hidden @ weight.T + bias."
