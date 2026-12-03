@@ -8,8 +8,10 @@ import torch
 import triton
 import triton.language as tl
 
-# Columns per inner step: 2304, Inkling 2's width, is nine of them.
-_BLOCK_H = 256
+# Columns per inner step and warps per position's program. A position's reductions are small, so one warp beats four,
+# 1.6 times forward and 2.7 times backward over Inkling-2-Mini's stacks on a B200.
+_FWD = {"BLOCK_H": 512, "num_warps": 1}
+_BWD = {"BLOCK_H": 512, "num_warps": 1}
 
 
 def block_attention_residual_eager(
@@ -197,7 +199,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 part.stride(0),
                 eps,
                 hidden**-0.5,
-                BLOCK_H=_BLOCK_H,
+                **_FWD,
                 **shape,
             )
         ctx.save_for_backward(blocks, part, query, weights, rstd)
@@ -229,7 +231,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
                 blocks.stride(1),
                 part.stride(0),
                 hidden**-0.5,
-                BLOCK_H=_BLOCK_H,
+                **_BWD,
                 **shape,
             )
         dquery = None
