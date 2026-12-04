@@ -313,6 +313,10 @@ the native expert adapters trainable again (`apply_expert_lora_trainability`) an
 an active adapter that trains holds, less the weights its variant keeps frozen, through PEFT's own `set_requires_grad`
 (`apply_cp_adapter_trainability`).
 
+## Fused LoRA linear
+
+Every loaded model runs PEFT's LoRA `Linear` through `patch_peft_lora_linear_forward` (`halo/models/peft_adapters.py`, applied in `apply_family_patches`). A call PEFT would run as vanilla LoRA runs `lora_linear` (`halo/kernels/lora_linear.py`): the adapter's scaled product accumulates into the base GEMM's output, and in the backward into the input gradient, through `addmm_` with `alpha`, instead of PEFT's separate scale and add over the full output each way. The result rounds once where PEFT's rounds twice. The fused path takes one active adapter, not merged or disabled, with no variant (DoRA), no dropout and no `lora_B` bias, on plain `nn.Linear` modules without hooks or a replaced forward, plain tensors of one dtype (no DTensor, so a TP-sharded base, or fp32 adapters over a bf16 base, falls back), a frozen base and autocast off. Every other call runs PEFT's forward. On Inkling-2-Mini's one-GPU LoRA row (r16 on the attention linears, one B200) it raised throughput 1.2 to 2.2% at every measured shape; `tests/cpu/models/test_peft_lora_linear.py` checks the output and gradients against PEFT's and each fallback.
+
 ## Measured cost
 
 Both tables measured on the Blackwell image, Halo 1.1.0 or earlier.

@@ -1,6 +1,8 @@
 """PEFT adapter parameters a tuner layer holds beside the module it wraps, the adapters that split a tied embedding
-pair, and the LoRA merge reproduced out of place. Rank-local; a sharded fold lives in ``halo.distributed.lora_fold``."""
+pair, the LoRA merge reproduced out of place, and a vanilla LoRA linear's forward fused into its GEMMs. Rank-local; a
+sharded fold lives in ``halo.distributed.lora_fold``."""
 
+import functools
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 
@@ -16,12 +18,15 @@ from peft.tuners.lora.variants import (
 from peft.tuners.tuners_utils import BaseTunerLayer
 from peft.utils import ModulesToSaveWrapper
 
+from halo.kernels.lora_linear import lora_linear
 from halo.models.introspection.module_tree import embedding_module, find_module_path
 
 # Exact types, as a subclass (torchao, Intel Neural Compressor) overrides the merge.
 _FOLDABLE_LORA_LAYERS = (Linear, Embedding, Conv1d, Conv2d, Conv3d, ParamWrapper)
 
 _CONV_LORA_LAYERS = (Conv1d, Conv2d, Conv3d)
+
+_FUSED_LORA_ATTR = "_halo_fused_lora"
 
 # ``id`` of each base tensor a LoRA merge rewrites → the layers folding into it (:func:`lora_fold_targets`).
 LoraFolds = dict[int, list[LoraLayer]]
@@ -236,3 +241,57 @@ def lora_folded(
 
 def is_conv_lora_layer(layer: LoraLayer) -> bool:
     return isinstance(layer, _CONV_LORA_LAYERS)
+
+
+def _is_plain_linear(module: torch.nn.Module) -> bool:
+    """A stock ``nn.Linear`` no hook or replaced forward stands between a call and its weight."""
+    return (
+        type(module) is torch.nn.Linear
+        and not (module._forward_hooks or module._forward_pre_hooks)
+        and "forward" not in module.__dict__
+    )
+
+
+def _fused_adapter(layer: Linear, x: torch.Tensor, args: tuple, kwargs: dict) -> str | None:
+    """The adapter a call runs, if PEFT would run it as vanilla LoRA alone on a frozen plain ``nn.Linear`` with plain
+    tensors of one dtype (no DTensor, nothing to cast), which :func:`lora_linear` reproduces; else None."""
+    if type(layer) is not Linear or args or kwargs or layer.disable_adapters or layer.merged:
+        return None
+    if torch.is_autocast_enabled() or torch.nn.modules.module._global_forward_hooks:
+        return None
+    active = [name for name in layer.active_adapters if name in layer.lora_A]
+    if len(active) != 1 or active[0] in layer.lora_variant:
+        return None
+    name = active[0]
+    base, down, up = layer.base_layer, layer.lora_A[name], layer.lora_B[name]
+    if not isinstance(layer.lora_dropout[name], torch.nn.Identity) or down.bias is not None or up.bias is not None:
+        return None
+    if not all(_is_plain_linear(module) for module in (base, down, up)):
+        return None
+    tensors = [x, base.weight, down.weight, up.weight] + ([] if base.bias is None else [base.bias])
+    if any(type(t) not in (torch.Tensor, torch.nn.Parameter) for t in tensors) or len({t.dtype for t in tensors}) > 1:
+        return None
+    if any(t.requires_grad for t in tensors[1:2] + tensors[4:]):
+        return None
+    return name
+
+
+def patch_peft_lora_linear_forward() -> None:
+    """Run PEFT's LoRA ``Linear`` through :func:`lora_linear` wherever :func:`_fused_adapter` names its adapter, and
+    PEFT's own forward everywhere else. Idempotent."""
+    stock = Linear.forward
+    if getattr(stock, _FUSED_LORA_ATTR, False):
+        return
+
+    @functools.wraps(stock)
+    def forward(self, x, *args, **kwargs):
+        name = _fused_adapter(self, x, args, kwargs)
+        if name is None:
+            return stock(self, x, *args, **kwargs)
+        base = self.base_layer
+        return lora_linear(
+            x, base.weight, base.bias, self.lora_A[name].weight, self.lora_B[name].weight, self.scaling[name]
+        )
+
+    setattr(forward, _FUSED_LORA_ATTR, True)
+    Linear.forward = forward

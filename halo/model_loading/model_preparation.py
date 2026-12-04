@@ -49,6 +49,7 @@ from halo.models.hyper_connections import apply_hyper_connection_patches
 from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
 from halo.models.introspection.model_classes import auto_map_references, mapped_model_class
 from halo.models.moe.family_specs import find_moe_family_spec
+from halo.models.peft_adapters import patch_peft_lora_linear_forward
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -180,6 +181,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     ensure_cudnn_sdpa_off_on_affected_hopper()
     if attn_implementation == "sdpa" and has_head_dim_beyond_flash(model_config):
         patch_sdpa_for_wide_heads()
+    # Else each LoRA linear scales and adds its adapter's output over the full output, in a kernel each way.
+    patch_peft_lora_linear_forward()
     # Else each forward's mask construction reads whether position_ids hold packed documents, for a mask flash ignores.
     if is_flash_attn_implementation(attn_implementation):
         patch_transformers_packed_sequence_probe()
