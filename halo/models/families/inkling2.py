@@ -19,6 +19,7 @@ from halo.kernels.block_attention_residual import block_attention_residual
 from halo.kernels.l2_clip import l2_clip
 from halo.kernels.message_gate import gated_blend, normed_pair, sigmoid_gate
 from halo.kernels.padded_head import padded_head_logits
+from halo.kernels.rms_norm import OUTPUT_DTYPE_ATTR
 from halo.kernels.short_convolution import dynamic_short_convolution, short_convolution
 from halo.kernels.softcap import softcap
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, RelativeLogits
@@ -45,6 +46,14 @@ _RESTARTS_ATTR = "_inkling2_restarts"
 # Upstream's expert blocks, which read their routing on the host; set on a text model: whether it still holds one.
 _UPSTREAM_MOE = (inkling2_modeling.Inkling2SparseMoeBlock, inkling2_loop_modeling.Inkling2LoopSparseMoeBlock)
 _UPSTREAM_MOE_ATTR = "_halo_upstream_moe"
+# A decoder layer's weighted norms, whose fp32 output each layer kind only casts to its input dtype.
+_CAST_NORMS = (
+    "input_layernorm",
+    "q_input_layernorm",
+    "k_input_layernorm",
+    "v_input_layernorm",
+    "post_attention_layernorm",
+)
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -152,8 +161,9 @@ def _relative_position_bias_forward(upstream):
 
 def _decoder_layer_forward(upstream):
     """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
-    short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Set per layer call, so
-    a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer."""
+    short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache), and on each weighted
+    norm the layer's input dtype, which upstream casts the norm's fp32 output to. Set per layer call, so a
+    gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer."""
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -171,11 +181,17 @@ def _decoder_layer_forward(upstream):
         )
         for convolution in convolutions:
             convolution.document_positions = positions
+        norms = [getattr(self, name) for name in _CAST_NORMS if hasattr(self, name)]
+        hidden_states = args[0] if args else kwargs["hidden_states"]
+        for norm in norms:
+            setattr(norm, OUTPUT_DTYPE_ATTR, hidden_states.dtype)
         try:
             return upstream(self, *args, **kwargs)
         finally:
             for convolution in convolutions:
                 convolution.document_positions = None
+            for norm in norms:
+                setattr(norm, OUTPUT_DTYPE_ATTR, None)
 
     return forward
 
