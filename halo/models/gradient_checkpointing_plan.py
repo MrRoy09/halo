@@ -18,6 +18,8 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
+# Declared on a model class whose runs take the plan when gradient_checkpointing_plan is left unset.
+PLANNED_BY_DEFAULT_ATTR = "_halo_plans_checkpointing_by_default"
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
@@ -27,7 +29,9 @@ PLAN_OFF_REMEDY = (
 class StepMemory:
     """Bytes. ``head_phase_peak`` is the peak before the first backward recompute, ``backward_peak`` before the
     optimizer step; ``layer_recompute_bytes`` is what one layer's recompute leaves allocated (its uncheckpointed saved
-    set) and ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL buffers)."""
+    set) and ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL buffers).
+    ``layer_held_bytes`` is, per layer, what its recomputes in one micro-step left allocated past their inputs: what
+    the layer holds unchecked, every pass of a looped one counted; empty prices each layer at the largest recompute."""
 
     peak: int
     head_phase_peak: int
@@ -36,6 +40,7 @@ class StepMemory:
     layer_input_bytes: int
     reserved_peak: int
     non_torch_bytes: int
+    layer_held_bytes: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -53,8 +58,9 @@ class PlanContext:
     packed_rows: bool
     multimodal_rows: bool
     ep_group_size: int
-    looped_layers: bool
     fingerprint: dict[str, Any] = field(default_factory=dict)
+    # Unpacked rows: the tokens of a full micro-batch, batch × max_length; None for packed rows or no max_length.
+    full_rows_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -93,18 +99,14 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         reasons.append(
             "auto_find_batch_size answers an OOM by halving the batch mid-run, under a plan measured for the full one"
         )
-    if not ctx.packed_rows:
+    if not ctx.packed_rows and ctx.full_rows_tokens is None:
         reasons.append(
-            "the collator does not pack the rows, so micro-batches vary in token count and the measured step need "
-            "not be the largest (SFT packs them under packing: true or from a corpus pre-processed packed)"
+            "the collator does not pack the rows and no max_length bounds them, so micro-batches vary in token count "
+            "and the measured step need not be the largest (SFT packs them under packing: true or from a corpus "
+            "pre-processed packed)"
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
-    if ctx.looped_layers:
-        reasons.append(
-            "the model loops some of its layers (Inkling-2-Mini): an unchecked looped layer keeps one activation set "
-            "per pass, where the plan prices one per layer"
-        )
     return reasons
 
 
@@ -125,11 +127,16 @@ def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
 
 
 def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int) -> int:
-    """A layer that stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more through the
-    forward and the backward, and with no layer checkpointed the backward loses its recompute; the optimizer phase,
-    after the activations are freed, is the same under every policy."""
+    """A layer that stops being checkpointed holds its ``layer_held_bytes`` more through the forward and the backward,
+    and with no layer checkpointed the backward loses its recompute; the optimizer phase, after the activations are
+    freed, is the same under every policy."""
+    held = step.layer_held_bytes or (step.layer_recompute_bytes - step.layer_input_bytes,) * num_layers
+    if len(held) != num_layers:
+        raise ValueError(f"The measured step holds {len(held)} layers' activations; the plan prices {num_layers}.")
     checkpointed = checkpointed_layer_count(num_layers, every_n_layers)
-    extra = (num_layers - checkpointed) * (step.layer_recompute_bytes - step.layer_input_bytes)
+    extra = sum(
+        nbytes for index, nbytes in enumerate(held) if every_n_layers == CHECKPOINTING_OFF or index % every_n_layers
+    )
     head_phase = step.head_phase_peak + extra
     backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed == 0 else 0)
     return max(head_phase, backward, step.peak)

@@ -57,6 +57,7 @@ from halo.models.gradient_checkpointing_plan import (
 )
 from halo.models.moe.router_aux_gradient import install_router_aux_gradient
 from tests.common.gloo import run_gloo_ranks
+from tests.common.numerics import max_abs_rel_err
 from tests.common.repo import load_script_module
 from tests.common.tiny_models import (
     TINY_BAILING_LING3_MLA_FAMILY,
@@ -143,6 +144,10 @@ def _tiny(kind: str, layers: int = LAYERS):
     }
     if kind == "dense":
         return Qwen3ForCausalLM(Qwen3Config(**common)).train()
+    if kind == "looped":
+        # Inkling-2-Mini's layout scaled down: layers 2-5 of 8 run three times a forward.
+        family = TINY_MOE_FAMILIES["inkling2_loop_text"]
+        return tiny_family_model(family, overrides={"vocab_size": VOCAB, "num_hidden_layers": layers}).train()
     aux = {"router_aux_loss_coef": 0.01, "output_router_logits": True} if kind == "moe_aux" else {}
     return Qwen3MoeForCausalLM(
         Qwen3MoeConfig(**common, moe_intermediate_size=64, num_experts=8, num_experts_per_tok=2, **aux)
@@ -225,7 +230,7 @@ def _measured(kind: str, tracker: _LiveBytes, batch: int = 1, seq: int = SEQ, ac
     return model, optimizer, reading
 
 
-@pytest.mark.parametrize("kind", ["dense", "moe", "moe_aux"])
+@pytest.mark.parametrize("kind", ["dense", "moe", "moe_aux", "looped"])
 def test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not_move(kind):
     tracker = _LiveBytes()
     model, optimizer, reading = _measured(kind, tracker)
@@ -235,10 +240,15 @@ def test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not
         apply_checkpointing_policy(model, k)
         measured = _train_step(model, optimizer, tracker)
         predicted = predict_peak(reading, LAYERS, k)
-        assert measured <= predicted <= 1.005 * measured, (k, predicted, measured)
+        # The looped layers' recomputes read about 2% above what they hold unchecked: still a bound from above.
+        assert measured <= predicted <= (1.03 if kind == "looped" else 1.005) * measured, (k, predicted, measured)
     # A switch that never reached the layers would read as full checkpointing.
     apply_checkpointing_policy(model, 1)
     assert _train_step(model, optimizer, tracker) < 0.8 * predict_peak(reading, LAYERS, CHECKPOINTING_OFF)
+    if kind == "looped":
+        # Layers 2-5 run three passes: each holds about three times what an unlooped layer does.
+        held = reading.layer_held_bytes
+        assert min(held[2:6]) > 2.5 * max(held[:2] + held[6:]), held
     # Every policy replays the same forward, bitwise against a fully checkpointed copy.
     reference = _enabled(kind)
     reference.load_state_dict(model.state_dict())
@@ -246,7 +256,13 @@ def test_one_checkpointed_step_predicts_every_relaxed_policy_and_numerics_do_not
     for k in (CHECKPOINTING_OFF, 4, 2):
         apply_checkpointing_policy(model, k)
         loss, grads = _grads(model)
-        assert loss == loss_full and all(torch.equal(grads[n], grads_full[n]) for n in grads_full), k
+        assert loss == loss_full, k
+        if kind == "looped":
+            # A looped layer's weights take one gradient per pass: a reentrant checkpoint adds each to .grad in turn,
+            # an unchecked layer's graph sums them first, so they agree to rounding.
+            assert all(max_abs_rel_err(grads[n], grads_full[n]) < 1e-5 for n in grads_full), k
+        else:
+            assert all(torch.equal(grads[n], grads_full[n]) for n in grads_full), k
 
 
 @pytest.mark.parametrize("kind", ["dense", "moe"])
@@ -383,7 +399,6 @@ _CLEAN = PlanContext(
     packed_rows=True,
     multimodal_rows=False,
     ep_group_size=1,
-    looped_layers=False,
     fingerprint=FINGERPRINT,
 )
 
@@ -401,7 +416,6 @@ _CLEAN = PlanContext(
         {"auto_find_batch_size": True},
         {"packed_rows": False},
         {"multimodal_rows": True},
-        {"looped_layers": True},
     ],
 )
 def test_each_refusal_fires_alone(change):
@@ -658,8 +672,15 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     )
     clean = build(sft(packing=True))
     assert refusal_reasons(clean) == [] and clean.num_layers == LAYERS
+    assert clean.full_rows_tokens is None
     # The rows the collator builds decide: here a corpus pre-processed packed under packing: false.
     assert refusal_reasons(build(sft(packing=False))) == []
+    # Unpacked rows max_length caps: planned, from a measured step of full rows.
+    unpacked = build(sft(packing=False, per_device_train_batch_size=3), packed_rows=False)
+    assert refusal_reasons(unpacked) == [] and unpacked.full_rows_tokens == 3 * SEQ
+    # A looped model is planned: its measured step prices every pass of a looped layer.
+    looped = build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]))
+    assert refusal_reasons(looped) == []
     fingerprint = build_plan_fingerprint(
         sft(packing=True), model, ParallelismConfig(), num_layers=clean.num_layers, total_device_bytes=2**30
     )
@@ -667,7 +688,7 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     assert fingerprint["model_type"] == "qwen3_moe" and fingerprint["total_device_bytes"] == 2**30
     refused = {
         # packing: true over a corpus pre-processed unpacked trains padded rows of varying length.
-        "does not pack": build(sft(packing=True), packed_rows=False),
+        "does not pack": build(sft(packing=True, max_length=None), packed_rows=False),
         "generation": build(sft(packing=True), trainer_cls=_RolloutTrainer),
         "explicit": build(sft(packing=True, gradient_checkpointing_kwargs={"every_n_layers": 2})),
         "offload": build(sft(packing=True, gradient_checkpointing_kwargs={"offload": True})),
@@ -678,7 +699,6 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
         "pipeline": build(
             sft(packing=True), parallelism_config=ParallelismConfig(pp_size=2, world_size=4, gpus_per_node=2)
         ),
-        "loops": build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])),
     }
     for word, context in refused.items():
         reasons = refusal_reasons(context)
@@ -749,6 +769,18 @@ def test_callback_measures_step_two_relaxes_every_rank_alike_and_a_relaunch_afte
     assert all(r["restarted_peaks"] == r["peaks"][:3] for r in results)
 
 
+@pytest.mark.parametrize("rows", ["full", "short"])
+def test_unpacked_rows_relax_only_from_a_measured_step_of_full_rows(tmp_path, rows):
+    """Unpacked rows cut at max_length: a step of full rows bounds every later one; a shorter one does not, so the
+    plan keeps full checkpointing."""
+    tracker = _LiveBytes()
+    full_rows = SEQ if rows == "full" else SEQ + 1
+    context = dataclasses.replace(_CLEAN, packed_rows=False, full_rows_tokens=full_rows)
+    callback = GradientCheckpointingPlanCallback(context, total_device_bytes=2**40, reader=_reader(tracker))
+    trace, _ = _drive(callback, "dense", tracker, str(tmp_path), 3)
+    assert trace[-1][1] == (CHECKPOINTING_OFF if rows == "full" else 1)
+
+
 def test_the_callback_prices_the_backward_phase_at_its_own_pre_optimizer_mark(tmp_path):
     """On short rows the optimizer phase is the fully checkpointed step's peak, so a budget between the two off
     predictions relaxes to off only when ``on_pre_optimizer_step`` marks the backward end."""
@@ -777,7 +809,11 @@ def test_cuda_non_torch_bytes_are_the_device_bytes_the_allocator_does_not_reserv
 def _builder_worker(rank: int, out_dir: str, case: str):
     torch.set_num_threads(1)
     model = _enabled("dense")
-    config = SFTConfig(output_dir=out_dir, bf16=False, use_cpu=True, gradient_checkpointing=True, max_length=SEQ)
+    # Unpacked rows no max_length caps are refused: a later micro-batch could outgrow the measured one.
+    max_length = None if case == "unpacked" else SEQ
+    config = SFTConfig(
+        output_dir=out_dir, bf16=False, use_cpu=True, gradient_checkpointing=True, max_length=max_length
+    )
     # One GPU model reporting two totals (ECC mode), or two GPU models.
     total = 2**34 - (2**30 if case == "mixed_memory" and rank == 1 else 0)
     gpu_model = "H100" if case == "mixed_model" and rank == 1 else "B300"
@@ -907,9 +943,8 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
         captured.update(packed_rows=kwargs["packed_rows"], multimodal_rows=kwargs["multimodal_rows"])
         raise _Stop
 
-    no_op = {
-        name: mock.DEFAULT
-        for name in (
+    no_op = dict.fromkeys(
+        (
             "reject_multi_document_rows",
             "reject_unsupported_vlm_sft_options",
             "install_resolved_tokenizer",
@@ -917,8 +952,9 @@ def _sft_main_rows(tmp_path, yaml_body: str, *, preprocessed_packed: bool | None
             "apply_vision_options",
             "log_model_info",
             "log_script_dataset_examples",
-        )
-    }
+        ),
+        mock.DEFAULT,
+    )
     data = (dataset["train"], dataset["test"], None, mock.Mock())
     with (
         mock.patch.multiple(module, **no_op),

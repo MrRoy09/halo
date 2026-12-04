@@ -23,6 +23,7 @@ from halo.kernels.short_convolution import dynamic_short_convolution, short_conv
 from halo.kernels.softcap import softcap
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing_plan import PLANNED_BY_DEFAULT_ATTR
 from halo.models.head_transform import LINEAR_HEAD_FORWARD_ATTR
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
@@ -485,3 +486,5 @@ def apply_inkling2_patches() -> None:
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
+    # Measured on Inkling-2-Mini's reference row: relaxing checkpointing where memory allows pays at every length.
+    setattr(inkling2_loop_modeling.Inkling2LoopPreTrainedModel, PLANNED_BY_DEFAULT_ATTR, True)

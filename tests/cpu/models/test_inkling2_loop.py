@@ -35,6 +35,7 @@ from halo.models.families.inkling2 import (
     _router_forward,
     apply_inkling2_patches,
 )
+from halo.models.gradient_checkpointing_plan import PLANNED_BY_DEFAULT_ATTR
 from halo.models.introspection.loops import layer_passes, parameter_calls
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP, find_moe_family_spec
 from halo.models.mtp.spec import require_mtp_head_spec
@@ -86,6 +87,8 @@ def test_the_patches_reach_minis_copies():
     assert loop_modeling.Inkling2LoopBlockAttentionResidual.forward is _block_attention_residual_forward
     assert loop_modeling.Inkling2LoopMessageAttentionResidual.forward is _message_attention_residual_forward
     assert loop_modeling.get_relative_distance is not UPSTREAM_LOOP_GET_RELATIVE_DISTANCE
+    assert getattr(loop_modeling.Inkling2LoopForConditionalGeneration, PLANNED_BY_DEFAULT_ATTR, False)
+    assert getattr(loop_modeling.Inkling2LoopForCausalLM, PLANNED_BY_DEFAULT_ATTR, False)
 
 
 def test_the_message_residual_matches_upstreams_attention():
