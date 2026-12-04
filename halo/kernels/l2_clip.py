@@ -10,8 +10,10 @@ import triton.language as tl
 
 # The clip's denominator floor, upstream's literal.
 _NORM_FLOOR = tl.constexpr(1e-6)
-# Head vectors per program.
-_ROWS = 8
+# Per direction, elements per tile (one head's vectors over a run of tokens), tiles and warps per program; a
+# backward program sums its share of the scale gradient once over its tiles. Measured best at 16k tokens on a B200.
+_FWD_LAUNCH = (4096, 1, 4)
+_BWD_LAUNCH = (512, 16, 2)
 
 
 def l2_clip_eager(x: torch.Tensor, scale: torch.Tensor | None, threshold: float) -> torch.Tensor:
@@ -21,73 +23,97 @@ def l2_clip_eager(x: torch.Tensor, scale: torch.Tensor | None, threshold: float)
 
 
 @triton.jit
-def _scaled_rows(x_ptr, scale_ptr, row, n_rows, n_heads, head_dim, cols, HAS_SCALE: tl.constexpr):
-    mask = (cols < head_dim) & (row < n_rows)
-    x = tl.load(x_ptr + row * head_dim + cols, mask=mask, other=0.0).to(tl.float32)
-    w = tl.full(x.shape, 1.0, tl.float32)
+def _scaled_rows(
+    x_ptr,
+    scale_ptr,
+    first,
+    n_tokens,
+    n_heads,
+    head_dim,
+    HAS_SCALE: tl.constexpr,
+    BLOCK: tl.constexpr,
+    TOKENS: tl.constexpr,
+):
+    """This program's head (axis 1) over ``TOKENS`` tokens from ``first``: ``[TOKENS, BLOCK]`` inputs and offsets."""
+    head = tl.program_id(1)
+    tokens = first + tl.arange(0, TOKENS)
+    cols = tl.arange(0, BLOCK)
+    mask = (tokens[:, None] < n_tokens) & (cols[None, :] < head_dim)
+    offsets = (tokens[:, None] * n_heads + head) * head_dim + cols[None, :]
+    x = tl.load(x_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+    w = tl.full((1, BLOCK), 1.0, tl.float32)
     if HAS_SCALE:
-        w = tl.load(scale_ptr + (row % n_heads) * head_dim + cols, mask=mask, other=0.0).to(tl.float32)
-    return x, w, mask
+        w = tl.load(scale_ptr + head * head_dim + cols, mask=cols < head_dim, other=0.0).to(tl.float32)[None, :]
+    return x, w, offsets, mask
 
 
-# The row count changes every step; specialized, each class of it would compile its own binary.
-@triton.jit(do_not_specialize=["n_rows"])
+# The token count changes every step; specialized, each class of it would compile its own binary.
+@triton.jit(do_not_specialize=["n_tokens"])
 def _fwd_kernel(
     x_ptr,
     scale_ptr,
     out_ptr,
-    n_rows,
+    n_tokens,
     n_heads,
     head_dim,
     threshold,
     HAS_SCALE: tl.constexpr,
     BLOCK: tl.constexpr,
-    ROWS: tl.constexpr,
+    TOKENS: tl.constexpr,
 ):
-    cols = tl.arange(0, BLOCK)
-    for r in tl.static_range(ROWS):
-        row = tl.program_id(0).to(tl.int64) * ROWS + r
-        x, w, mask = _scaled_rows(x_ptr, scale_ptr, row, n_rows, n_heads, head_dim, cols, HAS_SCALE)
-        s = x * w
-        factor = tl.minimum(threshold / (tl.sqrt(tl.sum(s * s)) + _NORM_FLOOR), 1.0)
-        tl.store(out_ptr + row * head_dim + cols, s * factor, mask=mask)
+    first = tl.program_id(0).to(tl.int64) * TOKENS
+    x, w, offsets, mask = _scaled_rows(x_ptr, scale_ptr, first, n_tokens, n_heads, head_dim, HAS_SCALE, BLOCK, TOKENS)
+    s = x * w
+    factor = tl.minimum(threshold / (tl.sqrt(tl.sum(s * s, axis=1)) + _NORM_FLOOR), 1.0)
+    tl.store(out_ptr + offsets, s * factor[:, None], mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit(do_not_specialize=["n_tokens"])
 def _bwd_kernel(
     x_ptr,
     scale_ptr,
     dout_ptr,
     dx_ptr,
-    dscaled_ptr,
-    n_rows,
+    dscale_ptr,
+    n_tokens,
     n_heads,
     head_dim,
     threshold,
     HAS_SCALE: tl.constexpr,
     SCALE_GRAD: tl.constexpr,
     BLOCK: tl.constexpr,
-    ROWS: tl.constexpr,
+    TOKENS: tl.constexpr,
+    TILES: tl.constexpr,
 ):
-    cols = tl.arange(0, BLOCK)
-    for r in tl.static_range(ROWS):
-        row = tl.program_id(0).to(tl.int64) * ROWS + r
-        x, w, mask = _scaled_rows(x_ptr, scale_ptr, row, n_rows, n_heads, head_dim, cols, HAS_SCALE)
-        dout = tl.load(dout_ptr + row * head_dim + cols, mask=mask, other=0.0).to(tl.float32)
+    dscale = tl.zeros((TOKENS, BLOCK), dtype=tl.float32)
+    for tile in range(TILES):
+        first = (tl.program_id(0).to(tl.int64) * TILES + tile) * TOKENS
+        x, w, offsets, mask = _scaled_rows(
+            x_ptr, scale_ptr, first, n_tokens, n_heads, head_dim, HAS_SCALE, BLOCK, TOKENS
+        )
+        dout = tl.load(dout_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
         s = x * w
-        norm = tl.sqrt(tl.sum(s * s))
+        norm = tl.sqrt(tl.sum(s * s, axis=1))
         ratio = threshold / (norm + _NORM_FLOOR)
         # torch's clamp passes the gradient at the bound, so the factor depends on the norm wherever ratio <= 1.
         # d ratio/d s = -threshold / (norm + floor)^2 * s / norm; a clipped row has a norm far from zero.
-        coef = tl.where(ratio <= 1.0, -ratio / (norm + _NORM_FLOOR) / norm * tl.sum(s * dout), 0.0)
-        ds = tl.minimum(ratio, 1.0) * dout + coef * s
-        tl.store(dx_ptr + row * head_dim + cols, ds * w, mask=mask)
+        coef = tl.where(ratio <= 1.0, -ratio / (norm + _NORM_FLOOR) / norm * tl.sum(s * dout, axis=1), 0.0)
+        ds = tl.minimum(ratio, 1.0)[:, None] * dout + coef[:, None] * s
+        tl.store(dx_ptr + offsets, ds * w, mask=mask)
         if SCALE_GRAD:
-            tl.store(dscaled_ptr + row * head_dim + cols, ds * x, mask=mask)
+            dscale += ds * x
+    if SCALE_GRAD:
+        # This program's share of the head's scale gradient, summed over programs below.
+        cols = tl.arange(0, BLOCK)
+        row = tl.program_id(0).to(tl.int64) * n_heads + tl.program_id(1)
+        tl.store(dscale_ptr + row * head_dim + cols, tl.sum(dscale, axis=0), mask=cols < head_dim)
 
 
-def _launch_args(n_rows: int, head_dim: int) -> tuple[tuple[int], dict]:
-    return (triton.cdiv(n_rows, _ROWS),), {"BLOCK": triton.next_power_of_2(head_dim), "ROWS": _ROWS}
+def _launch_args(n_tokens: int, n_heads: int, head_dim: int, launch: tuple[int, int, int]) -> tuple[tuple, dict]:
+    tile, tiles, warps = launch
+    block = triton.next_power_of_2(head_dim)
+    tokens = max(1, tile // block)
+    return (triton.cdiv(n_tokens, tokens * tiles), n_heads), {"BLOCK": block, "TOKENS": tokens, "num_warps": warps}
 
 
 class _L2Clip(torch.autograd.Function):
@@ -95,10 +121,10 @@ class _L2Clip(torch.autograd.Function):
     def forward(ctx, x, scale, threshold):
         head_dim = x.shape[-1]
         n_heads = 1 if scale is None else scale.shape[0]
-        flat = x.contiguous().view(-1, head_dim)
+        flat = x.contiguous().view(-1, n_heads, head_dim)
         out = torch.empty_like(flat)
-        grid, tile = _launch_args(flat.shape[0], head_dim)
-        if flat.shape[0]:
+        grid, tile = _launch_args(flat.shape[0], n_heads, head_dim, _FWD_LAUNCH)
+        if flat.numel():
             _fwd_kernel[grid](
                 flat, scale, out, flat.shape[0], n_heads, head_dim, threshold, HAS_SCALE=scale is not None, **tile
             )
@@ -109,29 +135,29 @@ class _L2Clip(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         flat, scale = ctx.saved_tensors
-        n_rows, head_dim = flat.shape
+        n_tokens, n_heads, head_dim = flat.shape
         scale_grad = scale is not None and ctx.needs_input_grad[1]
         dx = torch.empty_like(flat)
-        # Per-row ``ds * x``, summed over the rows of each head below.
-        dscaled = torch.empty(flat.shape, device=flat.device, dtype=torch.float32) if scale_grad else dx
-        grid, tile = _launch_args(n_rows, head_dim)
-        if n_rows:
+        grid, tile = _launch_args(n_tokens, n_heads, head_dim, _BWD_LAUNCH)
+        # One partial scale gradient per program.
+        dscale = torch.empty(grid[0], n_heads, head_dim, device=flat.device, dtype=torch.float32) if scale_grad else dx
+        if flat.numel():
             _bwd_kernel[grid](
                 flat,
                 scale,
-                grad_out.contiguous().view(-1, head_dim),
+                grad_out.contiguous().view(flat.shape),
                 dx,
-                dscaled,
-                n_rows,
-                1 if scale is None else scale.shape[0],
+                dscale,
+                n_tokens,
+                n_heads,
                 head_dim,
                 ctx.threshold,
                 HAS_SCALE=scale is not None,
                 SCALE_GRAD=scale_grad,
+                TILES=_BWD_LAUNCH[1],
                 **tile,
             )
-        dscale = dscaled.view(-1, *scale.shape).sum(0).to(scale.dtype) if scale_grad else None
-        return dx.view(ctx.shape), dscale, None
+        return dx.view(ctx.shape), dscale.sum(0).to(scale.dtype) if scale_grad else None, None
 
 
 def l2_clip(x: torch.Tensor, scale: torch.Tensor | None, threshold: float) -> torch.Tensor:
