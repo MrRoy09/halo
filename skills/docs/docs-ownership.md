@@ -180,6 +180,7 @@ changes.
 | `halo/kernels/block_attention_residual.py` | `agent-docs/models/inkling2.md` |
 | `halo/kernels/l2_clip.py`, `halo/kernels/message_gate.py`, `halo/kernels/short_convolution.py` | `agent-docs/models/inkling2.md` |
 | `halo/kernels/relative_attention.py` | `agent-docs/models/inkling2.md`, `agent-docs/optimization/flash-attention.md` |
+| `halo/kernels/relative_attention_fa4.py` | `agent-docs/models/inkling2.md`, `agent-docs/optimization/flash-attention.md` |
 | `halo/kernels/moe_permute.py` | `agent-docs/optimization/grouped-gemm.md`, `agent-docs/parallelism/expert-parallelism.md`, `agent-docs/reference/troubleshooting.md` |
 | `halo/kernels/moe_route_sort.py` | `agent-docs/optimization/grouped-gemm.md`, `agent-docs/infrastructure/deepep.md`, `agent-docs/parallelism/expert-parallelism.md`, `agent-docs/optimization/torch-compile.md`, `agent-docs/reference/troubleshooting.md` |
 | `halo/kernels/hyper_connection.py`, `halo/kernels/gated_residual.py`, `halo/models/hyper_connections.py`, `halo/models/families/qwen4_exp/gated_residual.py` | `agent-docs/optimization/hyper-connection-kernels.md`, `agent-docs/optimization/torch-compile.md`, `agent-docs/models/glm5-next.md`, `agent-docs/models/deepseek-v4.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `human-docs/environment-variables.md` |

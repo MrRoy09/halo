@@ -1,12 +1,15 @@
 """The ``inkling2_relative_flex`` attention: Inkling 2's attention layers with the relative logits read at their
-compact ``[batch, heads, q_len, rel_extent]`` size and the sinks applied from the softmax normalizer, on Halo's Triton
-kernels in 16 bits and on compiled FlexAttention in fp32, whose block mask per row carries causality, the sliding
-window, padding and packed documents. A KV-cache decode step runs the eager attention."""
+compact ``[batch, heads, q_len, rel_extent]`` size and the sinks applied from the softmax normalizer, on FA4's kernels
+for bf16 single-document rows on Blackwell, Halo's Triton kernels for other 16-bit rows and compiled FlexAttention in
+fp32, whose block mask per row carries causality, the sliding window, padding and packed documents. A KV-cache decode
+step runs the eager attention."""
 
 from __future__ import annotations
 
+import functools
 import itertools
 import logging
+from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
@@ -16,6 +19,8 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.hardware import is_blackwell_gpu
+from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 from halo.kernels.relative_attention import relative_attention
 
 logger = logging.getLogger(__name__)
@@ -60,6 +65,7 @@ class _WarmupCall(NamedTuple):
     head_dim: int
     extent: int
     scaling: float
+    window: int | None
 
 
 def _first_keys(position_ids: torch.Tensor, window: int | None, batch: int, length: int) -> torch.Tensor:
@@ -150,6 +156,55 @@ def _row_bounds(
     return first, valid
 
 
+@functools.cache
+def _find_fa4_relative_attention() -> Callable | None:
+    """Halo's FA4 relative attention, or None where ``flash_attn.cute`` does not import."""
+    ensure_fa4_kernel_cache_env()
+    try:
+        from halo.kernels.relative_attention_fa4 import relative_attention_fa4  # noqa: PLC0415 — Blackwell-only
+    except ImportError:
+        return None
+    return relative_attention_fa4
+
+
+def _runs_fa4_relative_attention(query: torch.Tensor, extent: int) -> bool:
+    """bf16 at head width 128 (the width its hooks are validated at) on Blackwell, with a relative extent its aligned
+    vectors tile. A run under torch's deterministic algorithms keeps the Triton kernels, whose backward is atomic-free
+    where FA4 accumulates the query gradient with atomics."""
+    return (
+        query.dtype == torch.bfloat16
+        and query.shape[-1] == 128
+        and extent % 16 == 0
+        and is_blackwell_gpu()
+        and not torch.are_deterministic_algorithms_enabled()
+    )
+
+
+def _single_document_rows(
+    position_ids: torch.Tensor,
+    padding_mask: torch.Tensor | None,
+    first: torch.Tensor,
+    valid: torch.Tensor,
+    window: int | None,
+    batch: int,
+    length: int,
+) -> bool:
+    """Whether every row is one document with any padding at its end: each real query's first key is the row's start
+    or its window's edge, and no real token follows padding. One host sync per forward and window."""
+    cache = getattr(position_ids, _BLOCK_MASKS_ATTR)
+    key = ("single_document", window, batch, length)
+    entry = cache.get(key)
+    if entry is not None and entry[0] is padding_mask:
+        return entry[1]
+    index = torch.arange(length, device=first.device, dtype=first.dtype)
+    edge = index - (window - 1) if window is not None else torch.zeros_like(index)
+    starts_at_edge = ((first == edge.clamp_min(0)) | (valid == 0)).all()
+    padding_at_end = (valid[:, 1:] <= valid[:, :-1]).all()
+    verdict = bool(starts_at_edge & padding_at_end)
+    cache[key] = (padding_mask, verdict)
+    return verdict
+
+
 def _relative_score_mod(position_bias: torch.Tensor):
     """Adds the ``[1, heads, q_len, rel_extent]`` logits' entry at each score's distance, none at or past
     ``rel_extent``."""
@@ -231,6 +286,11 @@ def inkling2_relative_flex_attention(
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
     if _runs_relative_attention(query):
         first, valid = _row_bounds(position_ids, attention_mask, sliding_window, batch, length)
+        fa4 = _find_fa4_relative_attention() if _runs_fa4_relative_attention(query, extent) else None
+        if fa4 is not None and _single_document_rows(
+            position_ids, attention_mask, first, valid, sliding_window, batch, length
+        ):
+            return fa4(query, key, value, position_bias, sinks, sliding_window, scaling), None
         return relative_attention(query, key, value, position_bias, sinks, first, valid, scaling), None
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
@@ -292,6 +352,7 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
             module.head_dim,
             module.rel_extent,
             module.scaling,
+            module.sliding_window,
         )
         for module in model.modules()
         if isinstance(module, _ATTENTION_CLASSES) and module.config._attn_implementation == INKLING2_RELATIVE_FLEX
@@ -301,8 +362,9 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
 def warm_inkling2_relative_flex_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
-    """Compile the block-mask graph and, per attention signature of the model, the training and forward-only graphs,
-    so no rank compiles one mid-run. Rank-local; the caller fences it."""
+    """Compile the block-mask graph and, per attention signature of the model, the training and forward-only graphs
+    and kernels, so no rank compiles one mid-run: packed rows (Triton) and single-document rows (FA4 where it runs),
+    each padded or not. Rank-local; the caller fences it."""
     calls = _warmup_calls(model)
     if not calls:
         return
@@ -310,15 +372,21 @@ def warm_inkling2_relative_flex_kernels(
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
     for call in sorted(calls, key=str):
         span = max(call.extent, _TILE)
-        seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents
-        position_ids = torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)
+        seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge
+        documents = [torch.cat([torch.arange(span), torch.arange(seq - span)]).to(device).unsqueeze(0)]
         # A padded batch compiles Halo's kernels of their own (their padding branch is a compile-time switch);
         # FlexAttention reads padding from a tensor either way.
         padded = torch.ones(1, seq, dtype=torch.long, device=device)
         padded[:, -1] = 0
         probe = torch.empty(1, 1, 1, call.head_dim, device=device, dtype=dtype)
         padding_masks = (None, padded) if _runs_relative_attention(probe) else (None,)
-        for records_grad, padding_mask in itertools.product((True, False), padding_masks):
+        if (
+            _runs_relative_attention(probe)
+            and _runs_fa4_relative_attention(probe, call.extent)
+            and _find_fa4_relative_attention() is not None
+        ):
+            documents.append(torch.arange(seq, device=device).unsqueeze(0))
+        for records_grad, padding_mask, position_ids in itertools.product((True, False), padding_masks, documents):
 
             def zeros(*shape, records_grad=records_grad) -> torch.Tensor:
                 return torch.zeros(shape, device=device, dtype=dtype, requires_grad=records_grad)
@@ -330,6 +398,7 @@ def warm_inkling2_relative_flex_kernels(
                 zeros(1, call.kv_heads, seq, call.head_dim),
                 padding_mask,
                 call.scaling,
+                sliding_window=call.window,
                 # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
                 position_bias=zeros(1, seq, call.heads, call.extent).transpose(1, 2),
                 sinks=zeros(1, call.heads, seq, 1),
