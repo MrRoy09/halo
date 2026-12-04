@@ -26,6 +26,7 @@ _INSTALLED_ATTR = "_halo_training_graphs"
 _PENDING_ATTR = "_halo_training_graph_pending"
 # Set on the model: its modules holding state a forward reads or writes that a capture would freeze in place.
 _STATEFUL_ATTR = "_halo_training_graph_stateful"
+_RECORDED_OUTPUTS = ("output_hidden_states", "output_attentions", "output_router_logits")
 _FORWARD_PARAMETERS = ("self", "input_ids", "attention_mask", "position_ids", "cache", "inputs_embeds", "use_cache")
 
 
@@ -54,12 +55,10 @@ def _runs_graph(model, device: torch.device, cache, use_cache, kwargs: dict) -> 
         return False
     if device.type != "cuda" or cache is not None or use_cache or torch.is_autocast_enabled():
         return False
-    # Requested hidden states or attentions are recorded by hooks, which a replay does not run.
-    if kwargs.get("output_hidden_states") or kwargs.get("output_attentions"):
+    # Requested hidden states, attentions or router logits are recorded by hooks, which a replay does not run.
+    if any(kwargs.get(field) or getattr(model.config, field, False) for field in _RECORDED_OUTPUTS):
         return False
     if any(torch.is_tensor(value) for value in kwargs.values()):
-        return False
-    if kwargs.get("output_router_logits") or getattr(model.config, "output_router_logits", False):
         return False
     # A capture stalls every peer; a graph also reads each parameter where it lay, which an FSDP unshard moves.
     if is_multi_rank_run():
