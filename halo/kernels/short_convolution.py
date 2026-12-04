@@ -14,7 +14,7 @@ import triton.language as tl
 
 # Channels per program, and tokens per program.
 _BLOCK_C = 256
-_TOKENS = 4
+_TOKENS = 8
 # Tokens per program of the dynamic convolution, whose program spans one head's channels.
 _DYNAMIC_TOKENS = 16
 
@@ -69,24 +69,22 @@ def _fwd_kernel(
     TOKENS: tl.constexpr,
 ):
     b = tl.program_id(2).to(tl.int64)
+    t = tl.program_id(0).to(tl.int64) * TOKENS + tl.arange(0, TOKENS)
     cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     c_in = cols < hidden
     w_dtype = weight_ptr.dtype.element_ty
-    for i in tl.static_range(TOKENS):
-        t = tl.program_id(0).to(tl.int64) * TOKENS + i
-        if t < seq:
-            row = x_ptr + (b * seq + t) * hidden
-            acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
-            for lag in tl.static_range(K):
-                if _tap_valid(positions_ptr, b, t, seq, lag, stride_pb, HAS_POSITIONS):
-                    src = tl.load(row - lag * hidden + cols, mask=c_in, other=0.0).to(tl.float32)
-                    if HAS_MASK:
-                        src = src * tl.load(mask_ptr + b * seq + t - lag).to(tl.float32)
-                    w = tl.load(weight_ptr + cols * K + (K - 1 - lag), mask=c_in, other=0.0).to(tl.float32)
-                    acc += w * src.to(w_dtype).to(tl.float32)
-            x = tl.load(row + cols, mask=c_in, other=0.0).to(tl.float32)
-            out = (acc.to(w_dtype).to(tl.float32) + x) * scale
-            tl.store(out_ptr + (b * seq + t) * hidden + cols, out, mask=c_in)
+    rows = (b * seq + t)[:, None] * hidden + cols[None, :]
+    acc = tl.zeros((TOKENS, BLOCK_C), dtype=tl.float32)
+    for lag in tl.static_range(K):
+        valid = _tap_valid(positions_ptr, b, t, seq, lag, stride_pb, HAS_POSITIONS)
+        src = tl.load(x_ptr + rows - lag * hidden, mask=valid[:, None] & c_in[None, :], other=0.0).to(tl.float32)
+        if HAS_MASK:
+            src = src * tl.load(mask_ptr + b * seq + t - lag, mask=valid, other=0.0).to(tl.float32)[:, None]
+        w = tl.load(weight_ptr + cols * K + (K - 1 - lag), mask=c_in, other=0.0).to(tl.float32)
+        acc += w[None, :] * src.to(w_dtype).to(tl.float32)
+    in_seq = (t < seq)[:, None] & c_in[None, :]
+    x = tl.load(x_ptr + rows, mask=in_seq, other=0.0).to(tl.float32)
+    tl.store(out_ptr + rows, (acc.to(w_dtype).to(tl.float32) + x) * scale, mask=in_seq)
 
 
 @triton.jit(do_not_specialize=["seq"])
@@ -108,24 +106,23 @@ def _bwd_kernel(
 ):
     # dx[u] = scale * dout[u] + mask[u] * sum_l w[K-1-l] * scale * dout[u + l], over the taps that read u.
     b = tl.program_id(2).to(tl.int64)
+    u = tl.program_id(0).to(tl.int64) * TOKENS + tl.arange(0, TOKENS)
     cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     c_in = cols < hidden
     w_dtype = weight_ptr.dtype.element_ty
-    for i in tl.static_range(TOKENS):
-        u = tl.program_id(0).to(tl.int64) * TOKENS + i
-        if u < seq:
-            acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
-            for lag in tl.static_range(K):
-                t = u + lag
-                if _tap_valid(positions_ptr, b, t, seq, lag, stride_pb, HAS_POSITIONS):
-                    g = tl.load(dout_ptr + (b * seq + t) * hidden + cols, mask=c_in, other=0.0).to(tl.float32)
-                    w = tl.load(weight_ptr + cols * K + (K - 1 - lag), mask=c_in, other=0.0).to(tl.float32)
-                    acc += w * (g * scale).to(w_dtype).to(tl.float32)
-            through = acc.to(w_dtype).to(tl.float32)
-            if HAS_MASK:
-                through = through * tl.load(mask_ptr + b * seq + u).to(tl.float32)
-            g_u = tl.load(dout_ptr + (b * seq + u) * hidden + cols, mask=c_in, other=0.0).to(tl.float32)
-            tl.store(dx_ptr + (b * seq + u) * hidden + cols, through + g_u * scale, mask=c_in)
+    rows = (b * seq + u)[:, None] * hidden + cols[None, :]
+    acc = tl.zeros((TOKENS, BLOCK_C), dtype=tl.float32)
+    for lag in tl.static_range(K):
+        valid = _tap_valid(positions_ptr, b, u + lag, seq, lag, stride_pb, HAS_POSITIONS)
+        g = tl.load(dout_ptr + rows + lag * hidden, mask=valid[:, None] & c_in[None, :], other=0.0).to(tl.float32)
+        w = tl.load(weight_ptr + cols * K + (K - 1 - lag), mask=c_in, other=0.0).to(tl.float32)
+        acc += w[None, :] * (g * scale).to(w_dtype).to(tl.float32)
+    through = acc.to(w_dtype).to(tl.float32)
+    if HAS_MASK:
+        through = through * tl.load(mask_ptr + b * seq + u, mask=u < seq, other=0.0).to(tl.float32)[:, None]
+    in_seq = (u < seq)[:, None] & c_in[None, :]
+    g_u = tl.load(dout_ptr + rows, mask=in_seq, other=0.0).to(tl.float32)
+    tl.store(dx_ptr + rows, through + g_u * scale, mask=in_seq)
 
 
 def _grid(batch: int, seq: int, hidden: int) -> tuple[int, int, int]:
