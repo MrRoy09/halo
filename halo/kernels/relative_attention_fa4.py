@@ -1,6 +1,7 @@
-"""Inkling 2's relative attention on FA4's SM100 kernels: the compact relative logits enter through FA4's score hooks,
-read from copies skewed so a thread's scores are whole aligned vectors, and the per-query sinks scale the output by
-``sigmoid(lse - sink)``. Rows are single documents with any padding on the right."""
+"""Inkling 2's relative attention on FA4's SM100 kernels: the relative logits enter through FA4's score hooks, read
+from copies skewed so a thread's scores are whole aligned vectors, the forward's built from the logits' two
+rank-``d_rel`` factors, and the per-query sinks scale the output by ``sigmoid(lse - sink)``. Rows are single documents
+with any padding on the right."""
 
 from __future__ import annotations
 
@@ -191,19 +192,22 @@ patch_fa4_backward_hook_width()
 
 
 @triton.jit
-def _skew_forward(BIAS, SKEW, T, s_b, s_t, s_h, ROW, H: tl.constexpr, E: tl.constexpr, V: tl.constexpr,
-                  BT: tl.constexpr, BC: tl.constexpr):  # fmt: skip
-    """Rows ``q < T`` of the skew, zero from ``T`` on and in the gap columns."""
+def _skew_forward(STATES, PROJ, SKEW, T, s_b, s_t, s_h, ROW, H: tl.constexpr, E: tl.constexpr, V: tl.constexpr,
+                  R: tl.constexpr, BT: tl.constexpr, BC: tl.constexpr):  # fmt: skip
+    """Rows ``q < T`` of the skew, ``states[q] @ proj``, zero from ``T`` on and in the gap columns."""
     bh = tl.program_id(1)
     b, h = bh // H, bh % H
     q = tl.program_id(0) * BT + tl.arange(0, BT)
+    r = tl.arange(0, R)
+    row = STATES + b.to(tl.int64) * s_b + q[:, None].to(tl.int64) * s_t + h * s_h + r[None, :]
+    states = tl.load(row, mask=q[:, None] < T, other=0.0)
     for c0 in range(0, E + V - 1, BC):
         c = c0 + tl.arange(0, BC)
         d = c - (V - 1)
-        inside = c[None, :] < E + V - 1
-        source = BIAS + b.to(tl.int64) * s_b + q[:, None].to(tl.int64) * s_t + h * s_h + d[None, :]
-        value = tl.load(source, mask=inside & (q[:, None] < T) & (d[None, :] >= 0) & (d[None, :] < E), other=0.0)
-        tl.store(SKEW + bh.to(tl.int64) * ROW + q[:, None].to(tl.int64) * (E + V - 1) + c[None, :], value, mask=inside)
+        proj = tl.load(PROJ + r[:, None] * E + d[None, :], mask=(d[None, :] >= 0) & (d[None, :] < E), other=0.0)
+        value = tl.dot(states, proj).to(SKEW.dtype.element_ty)
+        target = SKEW + bh.to(tl.int64) * ROW + q[:, None].to(tl.int64) * (E + V - 1) + c[None, :]
+        tl.store(target, value, mask=c[None, :] < E + V - 1)
 
 
 @triton.jit
@@ -277,12 +281,13 @@ def _flat(rows: int, row: int, device: torch.device) -> torch.Tensor:
     return flat
 
 
-def _skewed_forward(bias: torch.Tensor, length: int) -> torch.Tensor:
-    batch, rows, heads, extent = bias.shape
+def _skewed_forward(states: torch.Tensor, proj: torch.Tensor, length: int) -> torch.Tensor:
+    batch, rows, heads, rank = states.shape
+    extent = proj.shape[-1]
     row = _forward_row(length, extent)
-    flat = _flat(batch * heads, row, bias.device)
+    flat = _flat(batch * heads, row, states.device)
     grid = (triton.cdiv(length, _COPY["BT"]), batch * heads)
-    _skew_forward[grid](bias, flat, rows, *bias.stride()[:3], row, heads, extent, _VECTOR, **_COPY)
+    _skew_forward[grid](states, proj, flat, rows, *states.stride()[:3], row, heads, extent, _VECTOR, rank, **_COPY)
     flat[: batch * heads * row].view(batch * heads, row)[:, length * (extent + _VECTOR - 1) :].zero_()
     flat[batch * heads * row :].zero_()
     return flat
@@ -303,29 +308,31 @@ def _skewed_backward(bias: torch.Tensor, length: int) -> torch.Tensor:
 
 class _RelativeAttentionFA4(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, query, key, value, bias, sinks, window, scale):
-        """``query``/``key``/``value`` ``[B, L, heads, D]`` at a padded length ``L``, ``bias`` the compact ``[B, T,
-        heads, extent]`` logits of the ``T <= L`` real positions, ``sinks`` ``[B, heads, L]``."""
+    def forward(ctx, query, key, value, states, proj, sinks, window, scale):
+        """``query``/``key``/``value`` ``[B, L, heads, D]`` at a padded length ``L``; the relative logits of the
+        ``T <= L`` real positions are ``states`` ``[B, T, heads, d_rel]`` times ``proj`` ``[d_rel, extent]``, built at
+        full size only inside the backward; ``sinks`` ``[B, heads, L]``."""
         batch, length, heads, head_dim = query.shape
-        hooks = _hooks(heads, bias.shape[-1])
+        hooks = _hooks(heads, proj.shape[-1])
         reach = (None, None) if window is None else (window - 1, 0)
         attn, lse, *_ = _flash_attn_fwd(
             query, key, value, softmax_scale=scale, causal=True, window_size_left=reach[0], window_size_right=reach[1],
-            score_mod=hooks.forward, aux_tensors=[_skewed_forward(bias, length)], return_lse=True,
+            score_mod=hooks.forward, aux_tensors=[_skewed_forward(states, proj, length)], return_lse=True,
         )  # fmt: skip
         out = torch.empty_like(attn)
         _scale_by_sink[(triton.cdiv(length, _SINK["BT"]), batch * heads)](
             attn, lse, sinks, out, length, heads, head_dim, **_SINK
         )
-        ctx.save_for_backward(query, key, value, bias, sinks, attn, lse)
+        ctx.save_for_backward(query, key, value, states, proj, sinks, attn, lse)
         ctx.reach, ctx.scale = reach, scale
         return out
 
     @staticmethod
     def backward(ctx, grad):
-        query, key, value, bias, sinks, attn, lse = ctx.saved_tensors
+        # The logits are rebuilt, not saved: the backward skew reads them along diagonals, which the factors make slow.
+        query, key, value, states, proj, sinks, attn, lse = ctx.saved_tensors
         batch, length, heads, head_dim = query.shape
-        rows, extent = bias.shape[1], bias.shape[-1]
+        rows, extent = states.shape[1], proj.shape[-1]
         hooks = _hooks(heads, extent)
         grad = grad.contiguous()
         grad_attn, grad_lse = torch.empty_like(attn), torch.empty_like(lse)
@@ -335,40 +342,44 @@ class _RelativeAttentionFA4(torch.autograd.Function):
         # Measured: a sliding layer stores its bias gradient in place faster, a full layer into the skew.
         sliding = ctx.reach[0] is not None
         if sliding:
-            grad_bias = torch.empty(batch, length, heads, extent, device=bias.device, dtype=bias.dtype)
+            grad_bias = torch.empty(batch, length, heads, extent, device=proj.device, dtype=proj.dtype)
             grad_bias[:, :extent].zero_()  # distances past the query's own position, which no tile reaches
             grad_bias[..., ctx.reach[0] + 1 :].zero_()  # distances past the window
             grad_store, gradient_hook = grad_bias.view(-1), hooks.gradient_compact
         else:
-            grad_store = _flat(batch * heads, _backward_row(length, extent), bias.device)
+            grad_store = _flat(batch * heads, _backward_row(length, extent), proj.device)
             gradient_hook = hooks.gradient_skewed
         grad_query, grad_key, grad_value = _flash_attn_bwd(
             query, key, value, attn, grad_attn, lse, ctx.scale, True, 0.0,
             window_size_left=ctx.reach[0], window_size_right=ctx.reach[1], score_mod=hooks.backward,
-            score_mod_bwd=gradient_hook, aux_tensors=[_skewed_backward(bias, length), grad_store], dlse=grad_lse,
+            score_mod_bwd=gradient_hook, aux_tensors=[_skewed_backward(states @ proj, length), grad_store], dlse=grad_lse,
         )  # fmt: skip
         if sliding:
             grad_bias = grad_bias[:, :rows]
         else:
-            grad_bias = torch.empty_like(bias, memory_format=torch.contiguous_format)
+            grad_bias = torch.empty(batch, rows, heads, extent, device=proj.device, dtype=proj.dtype)
             _unskew_backward[(triton.cdiv(rows, _COPY["BT"]), batch * heads)](
                 grad_store, grad_bias, rows, _backward_row(length, extent), heads, extent, _VECTOR, **_COPY
             )
-        return grad_query, grad_key, grad_value, grad_bias, -grad_lse.to(sinks.dtype), None, None
+        grad_states = grad_bias @ proj.t()
+        grad_proj = torch.einsum("bthr,bthe->re", states, grad_bias) if ctx.needs_input_grad[4] else None
+        return grad_query, grad_key, grad_value, grad_states, grad_proj, -grad_lse.to(sinks.dtype), None, None
 
 
 def relative_attention_fa4(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    position_bias: torch.Tensor,
+    states: torch.Tensor,
+    proj: torch.Tensor,
     sinks: torch.Tensor,
     window: int | None,
     scale: float,
 ) -> torch.Tensor:
-    """``query`` ``[B, heads, T, D]``, ``key``/``value`` ``[B, kv_heads, T, D]``, ``position_bias`` the compact ``[B,
-    heads, T, extent]`` logits, ``sinks`` ``[B, heads, T, 1]``; returns ``[B, T, heads, D]``. Each row is one document,
-    any padding at its end: padding keys come after every real query, so causality alone keeps them out of reach."""
+    """``query`` ``[B, heads, T, D]``, ``key``/``value`` ``[B, kv_heads, T, D]``, the relative logits ``states`` ``[B,
+    T, heads, d_rel]`` @ ``proj`` ``[d_rel, extent]``, ``sinks`` ``[B, heads, T, 1]``; returns ``[B, T, heads, D]``.
+    Each row is one document, any padding at its end: padding keys come after every real query, so causality alone
+    keeps them out of reach."""
     length = query.shape[2]
     pad = -length % _LENGTH_MULTIPLE
     query, key, value = (t.transpose(1, 2) for t in (query, key, value))
@@ -377,8 +388,6 @@ def relative_attention_fa4(
         query, key, value = (torch.nn.functional.pad(t, (0, 0, 0, 0, 0, pad)) for t in (query, key, value))
         sinks = torch.nn.functional.pad(sinks, (0, pad))
     query, key, value, sinks = (t.contiguous() for t in (query, key, value, sinks))
-    bias = position_bias.transpose(1, 2)
-    if bias.stride(-1) != 1:
-        bias = bias.contiguous()
-    out = _RelativeAttentionFA4.apply(query, key, value, bias, sinks, window, scale)
+    states = states if states.stride(-1) == 1 else states.contiguous()
+    out = _RelativeAttentionFA4.apply(query, key, value, states, proj.contiguous(), sinks, window, scale)
     return out[:, :length]

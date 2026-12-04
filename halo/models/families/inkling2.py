@@ -21,7 +21,7 @@ from halo.kernels.message_gate import gated_blend, normed_pair, sigmoid_gate
 from halo.kernels.padded_head import padded_head_logits
 from halo.kernels.short_convolution import dynamic_short_convolution, short_convolution
 from halo.kernels.softcap import softcap
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, RelativeLogits
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.gradient_checkpointing_plan import PLANNED_BY_DEFAULT_ATTR
 from halo.models.head_transform import LINEAR_HEAD_FORWARD_ATTR
@@ -131,8 +131,8 @@ def _relative_distance_forward(upstream):
 
 
 def _relative_position_bias_forward(upstream):
-    """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits in place of the dense
-    ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
+    """Under ``inkling2_relative_flex``, the factors of the ``[batch, heads, q_len, rel_extent]`` logits in place of
+    the dense ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
 
     def forward(self, hidden_states, relative_distance, position_ids):
         # A KV-cache decode step has fewer queries than keys and runs the eager attention.
@@ -144,8 +144,8 @@ def _relative_position_bias_forward(upstream):
             return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
-        # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
-        return (relative_states @ self.proj).transpose(1, 2)
+        # [batch, q_len, num_heads, d_rel] @ [d_rel, rel_extent], left unmultiplied for FA4's kernels
+        return RelativeLogits(relative_states, self.proj)
 
     return forward
 

@@ -57,6 +57,23 @@ _compiled_flex = torch.compile(flex_attention, dynamic=True)
 _compiled_block_mask = torch.compile(create_block_mask, dynamic=True)
 
 
+class RelativeLogits(NamedTuple):
+    """The compact relative logits as their two factors, ``states`` ``[B, Q, H, d_rel]`` times ``proj`` ``[d_rel,
+    rel_extent]``: FA4's kernels read them whole, every other path :meth:`logits`."""
+
+    states: torch.Tensor
+    proj: torch.Tensor
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        batch, length, heads, _ = self.states.shape
+        return (batch, heads, length, self.proj.shape[-1])
+
+    def logits(self) -> torch.Tensor:
+        """The ``[B, H, Q, rel_extent]`` logits, a transposed view of a ``[B, Q, H, rel_extent]`` tensor."""
+        return (self.states @ self.proj).transpose(1, 2)
+
+
 class _WarmupCall(NamedTuple):
     """What the compiled kernel's guards key on."""
 
@@ -64,6 +81,7 @@ class _WarmupCall(NamedTuple):
     kv_heads: int
     head_dim: int
     extent: int
+    rank: int
     scaling: float
     window: int | None
 
@@ -218,6 +236,10 @@ def _relative_score_mod(position_bias: torch.Tensor):
     return score_mod
 
 
+def _logits(position_bias: torch.Tensor | RelativeLogits) -> torch.Tensor:
+    return position_bias.logits() if isinstance(position_bias, RelativeLogits) else position_bias
+
+
 def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) -> torch.Tensor | None:
     """The 2D padding mask the kernel reads on a full-sequence forward, as a varlen flash kernel takes it (the documents
     come off ``position_ids``); the eager mask on a KV-cache decode step, which the eager attention runs."""
@@ -234,13 +256,14 @@ def inkling2_relative_flex_attention(
     scaling: float,
     dropout: float = 0.0,
     sliding_window: int | None = None,
-    position_bias: torch.Tensor | None = None,
+    position_bias: torch.Tensor | RelativeLogits | None = None,
     sinks: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """``query`` ``[B, H, Q, D]``, ``key``/``value`` ``[B, KV, Q, D]``, ``position_bias`` the compact
-    ``[B, H, Q, rel_extent]`` logits, ``sinks`` ``[B, H, Q, 1]``, ``attention_mask`` the 2D padding mask or None.
+    ``[B, H, Q, rel_extent]`` logits or their :class:`RelativeLogits` factors (FA4 runs only on the factors),
+    ``sinks`` ``[B, H, Q, 1]``, ``attention_mask`` the 2D padding mask or None.
 
     The ``score_mod`` adds the bias entry at each score's distance, none at or past ``rel_extent``, so no
     ``[q_len, kv_len]`` bias or score plane is built. The sink column, logit ``sink`` and value zero, takes the share
@@ -287,11 +310,14 @@ def inkling2_relative_flex_attention(
     if _runs_relative_attention(query):
         first, valid = _row_bounds(position_ids, attention_mask, sliding_window, batch, length)
         fa4 = _find_fa4_relative_attention() if _runs_fa4_relative_attention(query, extent) else None
-        if fa4 is not None and _single_document_rows(
-            position_ids, attention_mask, first, valid, sliding_window, batch, length
+        if (
+            fa4 is not None
+            and isinstance(position_bias, RelativeLogits)
+            and _single_document_rows(position_ids, attention_mask, first, valid, sliding_window, batch, length)
         ):
-            return fa4(query, key, value, position_bias, sinks, sliding_window, scaling), None
-        return relative_attention(query, key, value, position_bias, sinks, first, valid, scaling), None
+            return fa4(query, key, value, *position_bias, sinks, sliding_window, scaling), None
+        return relative_attention(query, key, value, _logits(position_bias), sinks, first, valid, scaling), None
+    position_bias = _logits(position_bias)
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
@@ -351,6 +377,7 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
             module.num_key_value_heads,
             module.head_dim,
             module.rel_extent,
+            module.relative_position_bias.proj.shape[0],
             module.scaling,
             module.sliding_window,
         )
@@ -399,8 +426,8 @@ def warm_inkling2_relative_flex_kernels(
                 padding_mask,
                 call.scaling,
                 sliding_window=call.window,
-                # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
-                position_bias=zeros(1, seq, call.heads, call.extent).transpose(1, 2),
+                # As the relative-logits patch emits it: the compiled graph guards on the strides of its logits.
+                position_bias=RelativeLogits(zeros(1, seq, call.heads, call.rank), zeros(call.rank, call.extent)),
                 sinks=zeros(1, call.heads, seq, 1),
                 position_ids=position_ids,
             )

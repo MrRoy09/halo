@@ -1,8 +1,9 @@
 #!/usr/bin/env python
-"""Inkling 2's relative attention on FA4 matches Halo's Triton kernel, output and the gradients of the query, keys,
-values, bias and sinks: full and sliding rows off the 256-token multiple, scores past the bias's extent, a right-padded
-batch, the layers' transposed layout. A new row length compiles nothing, and the attention routes single-document rows
-to FA4 and packed or left-padded ones to Triton."""
+"""Inkling 2's relative attention on FA4, fed the relative logits' two factors, matches Halo's Triton kernel on the
+logits they multiply to, output and the gradients of the query, keys, values, both factors and sinks: full and sliding
+rows off the 256-token multiple, scores past the bias's extent, a right-padded batch, the layers' transposed layout. A
+new row length compiles nothing, and the attention routes single-document rows to FA4 and packed or left-padded ones,
+or logits handed over multiplied out, to Triton."""
 
 from unittest import mock
 
@@ -20,7 +21,7 @@ from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd  # noqa: 
 
 from halo.kernels.relative_attention_fa4 import relative_attention_fa4  # noqa: E402
 
-HEADS, KV_HEADS, HEAD_DIM, EXTENT = 6, 2, 128, 256
+HEADS, KV_HEADS, HEAD_DIM, EXTENT, RANK = 6, 2, 128, 256, 16
 SCALE = HEAD_DIM**-0.5
 # Two bf16 kernels with different accumulation orders; a misread bias or sink is O(1).
 REL_TOL = 2e-2
@@ -34,10 +35,10 @@ def _inputs(batch, length, layout="heads"):
         query, key, value = (rand(batch, length, h, HEAD_DIM).transpose(1, 2) for h in (HEADS, KV_HEADS, KV_HEADS))
     else:
         query, key, value = (rand(batch, h, length, HEAD_DIM) for h in (HEADS, KV_HEADS, KV_HEADS))
-    # Laid out as the relative-logits patch emits it: [batch, q_len, heads, extent] seen as [batch, heads, ...].
-    bias = rand(batch, length, HEADS, EXTENT, scale=2.0).transpose(1, 2)
+    # The relative-logits patch's factors: [batch, q_len, heads, d_rel] @ [d_rel, extent], logits of about 2.
+    states, proj = rand(batch, length, HEADS, RANK), rand(RANK, EXTENT, scale=0.5)
     sinks = rand(batch, HEADS, length, 1, scale=2.0)
-    return [query, key, value, bias, sinks]
+    return [query, key, value, states, proj, sinks]
 
 
 def _bounds(batch, length, window, real):
@@ -69,9 +70,11 @@ def test_fa4_is_the_triton_kernel(case):
     grad = torch.randn(batch, length, HEADS, HEAD_DIM, device="cuda").to(torch.bfloat16)
     grad = grad * valid[:, :, None, None]  # a loss reads no padding position
     got = _run(lambda t: relative_attention_fa4(*t, window, SCALE), inputs, grad)
-    want = _run(lambda t: relative_attention(*t, first, valid, SCALE), inputs, grad)
+    want = _run(
+        lambda t: relative_attention(*t[:3], (t[3] @ t[4]).transpose(1, 2), t[5], first, valid, SCALE), inputs, grad
+    )
     real_query = valid.bool()
-    for name, g, w in zip(("out", "dq", "dk", "dv", "dbias", "dsinks"), got, want, strict=True):
+    for name, g, w in zip(("out", "dq", "dk", "dv", "dstates", "dproj", "dsinks"), got, want, strict=True):
         assert g.shape == w.shape and g.dtype == w.dtype, f"{case} {name}: {g.shape}/{g.dtype} vs {w.shape}/{w.dtype}"
         if name == "out":  # a padding query attends padding keys on FA4 alone; nothing downstream reads it
             g, w = g[real_query], w[real_query]
@@ -107,10 +110,14 @@ def test_single_document_rows_run_fa4_and_the_rest_triton():
         ("right_padding", 2, single.expand(2, -1), right, "fa4"),
         ("packed", 1, packed, None, "triton"),
         ("left_padding", 2, single.expand(2, -1), left, "triton"),
+        ("multiplied_out", 1, single, None, "triton"),
     )
     for name, batch, position_ids, mask, expected in cases:
         ran = []
-        query, key, value, bias, sinks = _inputs(batch, length)
+        query, key, value, states, proj, sinks = _inputs(batch, length)
+        bias = attention.RelativeLogits(states, proj)
+        if name == "multiplied_out":
+            bias = bias.logits()
         with (
             mock.patch.object(attention, "_find_fa4_relative_attention", lambda: lambda *a: ran.append("fa4")),
             mock.patch.object(attention, "relative_attention", lambda *a: ran.append("triton")),
