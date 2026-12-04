@@ -17,6 +17,8 @@ _DQ = {"BLOCK_M": 128, "BLOCK_N": 64, "num_warps": 8, "num_stages": 2}
 _DKV = {"BLOCK_M": 64, "BLOCK_N": 128, "num_warps": 8, "num_stages": 2}
 # Columns past distance zero in each skewed row: a tile's keys reach at most this far past its first query.
 _DIAG_PAD = max(_FWD["BLOCK_M"], _DQ["BLOCK_M"], _DKV["BLOCK_N"])
+# That bound holds only while each kernel's inner tile divides its outer one, so no tile overhangs the diagonal's.
+assert all(c["BLOCK_M"] % c["BLOCK_N"] == 0 for c in (_FWD, _DQ)) and _DKV["BLOCK_N"] % _DKV["BLOCK_M"] == 0
 
 
 # Scores run in base 2: exp2 is the hardware's exponential, and the scale folds into one multiply.

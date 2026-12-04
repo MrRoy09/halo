@@ -5,6 +5,7 @@ import dataclasses
 import functools
 import gc
 import json
+import logging
 import os
 import sys
 import weakref
@@ -41,6 +42,7 @@ from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpoint
 from halo.models.gradient_checkpointing_plan import (
     CHECKPOINTING_OFF,
     DENSE_BUDGET_FRACTION,
+    PLANNED_BY_DEFAULT_ATTR,
     GradientCheckpointingPlan,
     PlanContext,
     StepMemory,
@@ -675,9 +677,9 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     assert clean.full_rows_tokens is None
     # The rows the collator builds decide: here a corpus pre-processed packed under packing: false.
     assert refusal_reasons(build(sft(packing=False))) == []
-    # Unpacked rows max_length caps: planned, from a measured step of full rows.
-    unpacked = build(sft(packing=False, per_device_train_batch_size=3), packed_rows=False)
-    assert refusal_reasons(unpacked) == [] and unpacked.full_rows_tokens == 3 * SEQ
+    # One unpacked row per micro-batch that max_length caps: planned, from a measured step holding a full row.
+    unpacked = build(sft(packing=False, per_device_train_batch_size=1), packed_rows=False)
+    assert refusal_reasons(unpacked) == [] and unpacked.full_rows_tokens == SEQ
     # A looped model is planned: its measured step prices every pass of a looped layer.
     looped = build(sft(packing=True), model=tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]))
     assert refusal_reasons(looped) == []
@@ -688,7 +690,11 @@ def test_run_context_refuses_what_the_config_and_trainer_rule_out(tmp_path):
     assert fingerprint["model_type"] == "qwen3_moe" and fingerprint["total_device_bytes"] == 2**30
     refused = {
         # packing: true over a corpus pre-processed unpacked trains padded rows of varying length.
-        "does not pack": build(sft(packing=True, max_length=None), packed_rows=False),
+        "neither packed": build(sft(packing=True, max_length=None, per_device_train_batch_size=1), packed_rows=False),
+        # A padded batch counts its padding as tokens, so one full row among short ones would pass for a full step.
+        "single SFT rows": build(sft(packing=False, per_device_train_batch_size=3), packed_rows=False),
+        # A script that names no rows: its trainer may forward several rows per example (chosen with rejected).
+        "packing: true": build(sft(packing=False, per_device_train_batch_size=1), packed_rows=None),
         "generation": build(sft(packing=True), trainer_cls=_RolloutTrainer),
         "explicit": build(sft(packing=True, gradient_checkpointing_kwargs={"every_n_layers": 2})),
         "offload": build(sft(packing=True, gradient_checkpointing_kwargs={"offload": True})),
@@ -870,7 +876,7 @@ def test_the_builder_agrees_one_plan_input_across_ranks_and_floors_on_an_unfinis
         # Every rank raises, naming the field, instead of resolving a plan for a cluster it does not describe.
         assert all("plan's inputs differs across ranks" in r["error"] and "gpu_model" in r["error"] for r in results)
     else:
-        assert all("refused for this run" in r["error"] and "does not pack" in r["error"] for r in results)
+        assert all("refused for this run" in r["error"] and "neither packed" in r["error"] for r in results)
 
 
 def test_the_builder_needs_a_gpu(tmp_path):
@@ -904,12 +910,40 @@ def test_the_script_hands_the_plan_the_rows_its_caller_names():
             args, "config", "model", context, packed_rows=True, multimodal_rows=True
         ) == ["plan"]
         assert build.call_args.kwargs == {"packed_rows": True, "multimodal_rows": True}
-        # A script that names no rows (every trainer but SFT) hands the plan unpacked text rows, which it refuses.
+        # A script that names no rows (every trainer but SFT) hands the plan none, which it refuses.
         configure_balancing_and_build_callbacks(args, "config", "model", context)
-        assert build.call_args.kwargs == {"packed_rows": False, "multimodal_rows": False}
+        assert build.call_args.kwargs == {"packed_rows": None, "multimodal_rows": False}
         args.gradient_checkpointing_plan = "off"
         assert configure_balancing_and_build_callbacks(args, "config", "model", context) == []
         assert build.call_count == 2
+
+
+def test_an_unset_plan_runs_only_on_a_class_that_declares_it_and_falls_back_where_refused(caplog):
+    context = ScriptContext(
+        parallelism_config=ParallelismConfig(),
+        local_rank=0,
+        resume_checkpoint=None,
+        model_source="model",
+        trainer_cls=_PlainTrainer,
+    )
+    declares = type("Declares", (torch.nn.Module,), {PLANNED_BY_DEFAULT_ATTR: True})()
+    plain = torch.nn.Linear(1, 1)
+    unset, auto = (SimpleNamespace(gradient_checkpointing_plan=value) for value in (None, "auto"))
+    refusal = ValueError("refused for this run: reason")
+    with (
+        mock.patch.object(script_entry, "configure_moe_balancing", return_value="none"),
+        mock.patch.object(script_entry, "build_run_callbacks", side_effect=lambda *_args, **_kwargs: []),
+        mock.patch.object(script_entry, "build_gradient_checkpointing_plan_callback", return_value="plan") as build,
+    ):
+        assert configure_balancing_and_build_callbacks(unset, "config", plain, context) == []
+        assert build.call_count == 0
+        assert configure_balancing_and_build_callbacks(unset, "config", declares, context) == ["plan"]
+        build.side_effect = refusal
+        with caplog.at_level(logging.INFO, logger=script_entry.__name__):
+            assert configure_balancing_and_build_callbacks(unset, "config", declares, context) == []
+        assert "reason" in caplog.text
+        with pytest.raises(ValueError, match="reason"):
+            configure_balancing_and_build_callbacks(auto, "config", plain, context)
 
 
 class _Stop(Exception):

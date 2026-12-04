@@ -248,10 +248,11 @@ def build_plan_context(
     parallelism_config: ParallelismConfig,
     trainer_cls: type,
     *,
-    packed_rows: bool,
+    packed_rows: bool | None,
     multimodal_rows: bool,
 ) -> PlanContext:
-    """The refusal facts of this run, ``packed_rows`` and ``multimodal_rows`` as its collator builds them."""
+    """The refusal facts of this run, ``packed_rows`` and ``multimodal_rows`` as its collator builds them;
+    ``packed_rows`` is None from a script that names no rows, whose trainer may forward several rows per example."""
     gc_kwargs = training_config.gradient_checkpointing_kwargs or {}
     max_length = getattr(training_config, "max_length", None)
     return PlanContext(
@@ -263,12 +264,14 @@ def build_plan_context(
         torch_compile=bool(training_config.torch_compile),
         trains_on_generated_rollouts=trainer_cls.SYNCS_TO_EXTERNAL_GENERATOR,
         auto_find_batch_size=bool(training_config.auto_find_batch_size),
-        packed_rows=packed_rows,
+        packed_rows=bool(packed_rows),
         multimodal_rows=multimodal_rows,
         ep_group_size=parallelism_config.ep_group_size,
-        full_rows_tokens=None
-        if packed_rows or not max_length
-        else training_config.per_device_train_batch_size * max_length,
+        # ponytail: one row per micro-batch only, since a padded batch counts its padding as tokens and one full row
+        # among short ones would pass for a full step; lift it by counting the attention mask's tokens.
+        full_rows_tokens=max_length
+        if packed_rows is False and max_length and training_config.per_device_train_batch_size == 1
+        else None,
     )
 
 
@@ -381,7 +384,7 @@ def build_gradient_checkpointing_plan_callback(
     parallelism_config: ParallelismConfig,
     trainer_cls: type,
     *,
-    packed_rows: bool,
+    packed_rows: bool | None,
     multimodal_rows: bool,
 ) -> GradientCheckpointingPlanCallback:
     """COLLECTIVE: the callback, floored by the record in ``output_dir`` and budgeted on the world's smallest device.

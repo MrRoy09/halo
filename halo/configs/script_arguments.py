@@ -279,10 +279,10 @@ class CommonScriptArguments(TorchProfilerArguments, CheckpointArguments, ModelLo
     gradient_checkpointing_plan: Literal["off", "auto"] | None = field(
         default=None,
         metadata={
-            "help": "Unset: auto on Inkling 2 when the run allows a plan, else off. auto: measure one fully checkpointed step, then checkpoint only every k-th text decoder layer "
+            "help": "Unset: auto on Inkling-2-Mini when the run allows a plan, else off. auto: measure one fully checkpointed step, then checkpoint only every k-th text decoder layer "
             "(or none) while the predicted peak fits the device memory budget, one plan for every rank; a "
             "relaunch into the same output_dir after an unfinished run checkpoints at least one step more. Packed "
-            "SFT rows, or rows max_length caps; refused under PP, torch_compile, auto_find_batch_size, RL "
+            "SFT rows, or one SFT row per micro-batch under a max_length; refused under PP, torch_compile, auto_find_batch_size, RL "
             "rollouts, multimodal rows, activation offload, an explicit every_n_layers, model-level checkpointing "
             "or gradient_checkpointing off. "
             "See agent-docs/training-methods/callbacks.md#gradientcheckpointingplancallback."

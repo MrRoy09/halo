@@ -59,7 +59,7 @@ class PlanContext:
     multimodal_rows: bool
     ep_group_size: int
     fingerprint: dict[str, Any] = field(default_factory=dict)
-    # Unpacked rows: the tokens of a full micro-batch, batch × max_length; None for packed rows or no max_length.
+    # One unpacked SFT row per micro-batch: the tokens of a full one, max_length. None for any other rows.
     full_rows_tokens: int | None = None
 
 
@@ -101,9 +101,9 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         )
     if not ctx.packed_rows and ctx.full_rows_tokens is None:
         reasons.append(
-            "the collator does not pack the rows and no max_length bounds them, so micro-batches vary in token count "
-            "and the measured step need not be the largest (SFT packs them under packing: true or from a corpus "
-            "pre-processed packed)"
+            "the rows are neither packed SFT rows nor single SFT rows max_length caps, so micro-batches vary in "
+            "token count and the measured step need not be the largest (SFT packs them under packing: true or from a "
+            "corpus pre-processed packed; unpacked, it plans per_device_train_batch_size: 1 under a max_length)"
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")

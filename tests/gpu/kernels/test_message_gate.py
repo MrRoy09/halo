@@ -10,6 +10,7 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import (
     Inkling2LoopMessageGate,
 )
 
+from halo.kernels.message_gate import normed_pair, normed_pair_eager
 from halo.models.families.inkling2 import _gated_output_projection_forward, _message_gate_forward
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
@@ -73,6 +74,22 @@ def test_the_message_gate_is_the_eager_one(weight_dtype, tol):
     _compare(gate, _message_gate_forward, _eager_message_gate, [hidden, message], grad, tol, f"gate {weight_dtype}")
 
 
+def test_the_normed_pair_is_the_eager_one():
+    """Directly in fp32: through the gate, the norm's backward is a few percent of the hidden gradient's peak."""
+    torch.manual_seed(0)
+    hidden, message = (torch.randn(3, 401, HIDDEN, device="cuda") * 3 for _ in range(2))
+    grad = torch.randn(3, 401, 2 * HIDDEN, device="cuda")
+    results = []
+    for forward in (normed_pair, normed_pair_eager):
+        inputs = [t.clone().requires_grad_(True) for t in (hidden, message)]
+        out = forward(*inputs, EPS, torch.float32)
+        out.backward(grad)
+        results.append([out.detach(), *(t.grad for t in inputs)])
+    for name, got, want in zip(("out", "dhidden", "dmessage"), *results, strict=True):
+        rel = max_abs_rel_err(got, want)
+        assert rel < 1e-4, f"normed pair {name} rel {rel:.2e}"
+
+
 def test_a_message_unbound_from_the_stack_is_read_in_place():
     """The decoder's messages are ``unbind(-2)`` views of one ``[..., 4, hidden]`` stack, rows 4 * hidden apart."""
     gate = _message_gate(torch.float32)
@@ -112,6 +129,7 @@ def run(ctx) -> dict:
             f"message_gate_is_eager[{weight_dtype}]",
             lambda d=weight_dtype, t=tol: test_the_message_gate_is_the_eager_one(d, t),
         )
+    record_check(checks, "normed_pair_is_eager", test_the_normed_pair_is_the_eager_one)
     record_check(checks, "strided_message_in_place", test_a_message_unbound_from_the_stack_is_read_in_place)
     record_check(checks, "output_projection_is_eager", test_the_output_projection_is_the_eager_one)
     return {"checks": checks}
