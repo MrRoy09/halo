@@ -1,9 +1,8 @@
-"""Inkling 2's short convolutions over ``[batch, seq, hidden]``, as one Triton kernel per direction that reads the
-activations in place: the static ``(depthwise_causal_conv(x) + x) / sqrt(K + 1)``, which rounds through its weight's
-dtype as ``F.conv1d`` at that dtype does, and the dynamic one of the keys and values, whose tap at lag ``l`` weighs
-``static[l] + dynamic[t, head, l]`` in fp32, over ``/ sqrt(2K + 1)``. A tap at lag ``l`` reads token ``t - l`` only
-while ``t >= l`` and, given document positions, while the token's position is at least ``l``: it never crosses into
-the previous packed document."""
+"""Inkling 2's short convolutions over ``[batch, seq, hidden]``, one Triton kernel per direction reading the
+activations in place: the static ``(depthwise_causal_conv(x) + x) / sqrt(K + 1)``, rounded through its weight's dtype
+as ``F.conv1d`` rounds, and the keys' and values' dynamic one, tap ``l`` weighing ``static[l] + dynamic[t, head, l]``
+in fp32, over ``sqrt(2K + 1)``. A tap at lag ``l`` reads token ``t - l`` only while ``t >= l`` and, given document
+positions, while the token's position is at least ``l``, so it never crosses into the previous packed document."""
 
 from __future__ import annotations
 

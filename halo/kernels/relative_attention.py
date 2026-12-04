@@ -1,10 +1,8 @@
-"""Inkling 2's attention as Triton kernels: causal softmax attention whose keys reach back to each query's first key
-(its document's start or its sliding window's edge), plus a relative bias read at its compact
-``[batch, heads, q_len, extent]`` size (none at or past ``extent``) and a per-query sink logit of value zero. One
-forward kernel and two backward kernels (dq with the bias gradient, dk/dv with each group's query heads summed in the
-program), so no atomics. The kernels read the bias from a skewed copy in which each tile's entries form a rectangle, so
-the reads need no per-entry mask and vectorize. Queries, keys and values are read in the ``[batch, length, heads, dim]``
-layout the projections emit, so the transposed views the layers hand over are never copied."""
+"""Inkling 2's attention as Triton kernels: causal softmax attention back to each query's first key (its document's
+start or its window's edge), plus a relative bias of compact ``[batch, heads, q_len, extent]`` size and a zero-valued
+sink logit per query. One forward and two backward kernels (dq with the bias gradient, dk/dv summing each group's
+query heads), so no atomics; the bias is read from a skewed copy whose tiles are rectangles, and queries, keys and
+values in the ``[batch, length, heads, dim]`` layout the projections emit, so neither is masked per entry or copied."""
 
 from __future__ import annotations
 
