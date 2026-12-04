@@ -18,7 +18,7 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). EP run
 - **Elementwise kernels.** The family patch runs the head-vector L2 clips (`L2Clip`, `ScaledL2Clip`; `halo/kernels/l2_clip.py`) and the attention output gate, `attn * sigmoid(gate_proj(hidden))` (`halo/kernels/message_gate.py`), as one Triton kernel per direction.
 - **Attention residuals.** Decoder layers sum into blocks of `n_layers_per_attn_res_block` (6). Each sublayer's input, and the final norm's, is an attention with a learned query over the finished blocks plus the partial one. The family's patch (`halo/models/families/inkling2.py`) runs it as one Triton kernel per direction (`halo/kernels/block_attention_residual.py`): each position's rows are normed, scored, softmaxed over the blocks and mixed in registers, so the normed `[..., blocks, hidden]` stack is never built. Upstream routes it through the attention interface, which for this family runs the eager attention, two matmuls over that stack. Every decoder layer's backward runs two of these calls, one at a time.
 - **Attention residual cost.** On transformers 5.24.1 the patch takes 9.0 ms and peaks at 3.80 GiB against upstream's 18.0 ms and 8.02 GiB, for one call with three queries (a full-attention layer's attention input) over eight blocks at width 4608 and 8,192 tokens, forward and backward on one B200. `tests/gpu/models/test_inkling2_block_residual.py` holds the patch's outputs and input gradients to upstream's and its peak to no higher.
-- **Head.** The logits are softcapped at `final_logit_softcapping` (30) and cut from the padded 201024 columns to `unpadded_vocab_size` (200058).
+- **Head.** The logits are softcapped at `final_logit_softcapping` (30) and cut from the padded 201024 columns to `unpadded_vocab_size` (200058). On CUDA the head runs its GEMM over the vocabulary padded to a multiple of 8 (`halo/kernels/padded_head.py`): cuBLAS has no SM100 kernel at 200,058 columns and its fallback runs about five times slower. The softcap then caps the fp32 logits in place from the GEMM's bf16 output and keeps only that for its backward (`halo/kernels/softcap.py`), which scales the fused cross-entropy's gradient where it lies: two fp32 logit buffers fewer at the peak, 11 GiB at 16k tokens and 20 GiB at 4k × 7.
 
 ## EP layer
 
@@ -178,7 +178,7 @@ A short Inkling 2 step waits on the host: Inkling-2-Mini launches about 11,600 k
 
 - one process, training with gradients on, no KV cache, no requested hidden states or attentions;
 - 16-bit rows on `inkling2_relative_flex`, and Halo's EP layers in place of upstream's expert blocks, whose routing loop reads the host;
-- no decoder layer checkpointed, which on the reference row is where `gradient_checkpointing_plan` turns checkpointing off (1k to 4k tokens at batch 1);
+- no decoder layer checkpointed, which on the reference row is where `gradient_checkpointing_plan` turns checkpointing off (1k to 4k tokens at batch 1; at batch above 1 and from 8k tokens it keeps most layers checkpointed);
 - no trainable parameter holding a gradient: a second forward before the optimizer step would accumulate into the graph's own gradient buffers;
 - each row one unpadded document, the one host sync of the check, and the captured shape.
 

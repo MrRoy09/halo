@@ -178,6 +178,7 @@ changes.
 | `halo/kernels/expert_gemm.py`, `halo/kernels/grouped_mm.py` | `agent-docs/optimization/grouped-gemm.md` |
 | `halo/kernels/fused_glu.py` | `agent-docs/models/glm4.md`, `agent-docs/models/gpt-oss.md`, `agent-docs/optimization/liger-kernels.md`, `agent-docs/reference/configuration-reference.md`, `agent-docs/reference/troubleshooting.md`, `agent-docs/optimization/grouped-gemm.md`, `agent-docs/optimization/torch-compile.md`, `agent-docs/parallelism/expert-parallelism.md` |
 | `halo/kernels/softcapped_glu.py` | `agent-docs/models/inkling2.md`, `agent-docs/optimization/liger-kernels.md` |
+| `halo/kernels/padded_head.py`, `halo/kernels/softcap.py` | `agent-docs/models/inkling2.md` |
 | `halo/kernels/block_attention_residual.py` | `agent-docs/models/inkling2.md` |
 | `halo/kernels/l2_clip.py`, `halo/kernels/message_gate.py`, `halo/kernels/short_convolution.py` | `agent-docs/models/inkling2.md` |
 | `halo/kernels/relative_attention.py` | `agent-docs/models/inkling2.md`, `agent-docs/optimization/flash-attention.md` |

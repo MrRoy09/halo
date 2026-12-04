@@ -65,6 +65,9 @@ class PlanContext:
 
 @dataclass(frozen=True)
 class GradientCheckpointingPlan:
+    """``every_n_layers`` is transformers' ``index % k == 0`` rule for ``k`` >= 1, off at 0, and below 0, ``-n``, every
+    layer but the last ``n``: the steps between every second layer and every layer."""
+
     every_n_layers: int
     fingerprint: dict[str, Any]
     finished: bool = False
@@ -101,9 +104,9 @@ def refusal_reasons(ctx: PlanContext) -> list[str]:
         )
     if not ctx.packed_rows and ctx.full_rows_tokens is None:
         reasons.append(
-            "the rows are neither packed SFT rows nor single SFT rows max_length caps, so micro-batches vary in "
+            "the rows are neither packed SFT rows nor unpacked SFT rows max_length caps, so micro-batches vary in "
             "token count and the measured step need not be the largest (SFT packs them under packing: true or from a "
-            "corpus pre-processed packed; unpacked, it plans per_device_train_batch_size: 1 under a max_length)"
+            "corpus pre-processed packed; unpacked, it plans rows padded under a max_length)"
         )
     if ctx.multimodal_rows:
         reasons.append("multimodal rows: vision activations do not scale with the measured text shape")
@@ -119,11 +122,23 @@ def reject_unplannable_run(ctx: PlanContext) -> None:
         )
 
 
-def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
-    """Under transformers' ``index % k == 0`` rule; 0 for off."""
+def is_checkpointed(index: int, num_layers: int, every_n_layers: int) -> bool:
+    """Whether layer ``index`` recomputes under ``every_n_layers`` (:class:`GradientCheckpointingPlan`)."""
     if every_n_layers == CHECKPOINTING_OFF:
-        return 0
-    return -(-num_layers // every_n_layers)
+        return False
+    if every_n_layers < 0:
+        return index < num_layers + every_n_layers
+    return index % every_n_layers == 0
+
+
+def describe_policy(every_n_layers: int) -> str:
+    if every_n_layers < 0:
+        return f"every layer but the last {-every_n_layers}"
+    return f"every_n_layers={every_n_layers}"
+
+
+def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
+    return sum(is_checkpointed(index, num_layers, every_n_layers) for index in range(num_layers))
 
 
 def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int) -> int:
@@ -134,9 +149,7 @@ def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int) -> int:
     if len(held) != num_layers:
         raise ValueError(f"The measured step holds {len(held)} layers' activations; the plan prices {num_layers}.")
     checkpointed = checkpointed_layer_count(num_layers, every_n_layers)
-    extra = sum(
-        nbytes for index, nbytes in enumerate(held) if every_n_layers == CHECKPOINTING_OFF or index % every_n_layers
-    )
+    extra = sum(nbytes for index, nbytes in enumerate(held) if not is_checkpointed(index, num_layers, every_n_layers))
     head_phase = step.head_phase_peak + extra
     backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed == 0 else 0)
     return max(head_phase, backward, step.peak)
@@ -144,14 +157,15 @@ def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int) -> int:
 
 def candidate_policies(num_layers: int) -> list[int]:
     """From least to most recompute. Every step checkpoints more layers than the last, so a restart whose floor rises
-    one step (:func:`recompute_floor_index`) always moves activations into recompute."""
+    one step (:func:`recompute_floor_index`) always moves activations into recompute. Past every second layer, one
+    layer at a time: a long row's activations fit a few layers unchecked where half of them would not."""
     policies, checkpointed = [CHECKPOINTING_OFF], 0
     for k in (8, 4, 3, 2):
         count = checkpointed_layer_count(num_layers, k)
         if k <= num_layers and count > checkpointed:
             policies.append(k)
             checkpointed = count
-    return [*policies, 1]
+    return [*policies, *range(checkpointed + 1 - num_layers, 0), 1]
 
 
 def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
@@ -212,5 +226,5 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
             f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
         )
     for index, layer in enumerate(layers):
-        layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
+        layer.gradient_checkpointing = is_checkpointed(index, len(layers), every_n_layers)
     return sum(layer.gradient_checkpointing for layer in layers)

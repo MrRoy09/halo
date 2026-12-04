@@ -28,6 +28,7 @@ from halo.models.gradient_checkpointing_plan import (
     StepMemory,
     apply_checkpointing_policy,
     candidate_policies,
+    describe_policy,
     fingerprint_mismatches,
     plan_budget_bytes,
     plan_layers,
@@ -233,8 +234,8 @@ def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int)
         if world_floor:
             logger.warning(
                 f"A run that left {path} ended before it finished training on its checkpointing plan (an OOM, a "
-                f"crash or a preemption), so this run checkpoints at least one step more: every_n_layers="
-                f"{candidate_policies(num_layers)[world_floor]} or tighter (0 = off, 1 = every layer). Delete the "
+                f"crash or a preemption), so this run checkpoints at least one step more: "
+                f"{describe_policy(candidate_policies(num_layers)[world_floor])} or tighter (0 = off, 1 = every layer). Delete the "
                 f"file on every node to plan without that floor."
             )
         elif mismatches:
@@ -267,10 +268,10 @@ def build_plan_context(
         packed_rows=bool(packed_rows),
         multimodal_rows=multimodal_rows,
         ep_group_size=parallelism_config.ep_group_size,
-        # ponytail: one row per micro-batch only, since a padded batch counts its padding as tokens and one full row
-        # among short ones would pass for a full step; lift it by counting the attention mask's tokens.
-        full_rows_tokens=max_length
-        if packed_rows is False and max_length and training_config.per_device_train_batch_size == 1
+        # A padded row holds activations at every position, as the experts route padding too, so a micro-batch padded
+        # to max_length bounds every later one at its batch size.
+        full_rows_tokens=max_length * training_config.per_device_train_batch_size
+        if packed_rows is False and max_length
         else None,
     )
 
@@ -353,7 +354,8 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
             if is_global_main_process():
                 logger.warning(
                     f"The checkpointing plan's measured step held {measured_tokens} tokens in its largest micro-batch, "
-                    f"short of the {full_rows} of full max_length rows a later step may hold: full checkpointing kept."
+                    f"short of the {full_rows} of a micro-batch padded to max_length a later step may hold: full "
+                    "checkpointing kept."
                 )
         self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
         agree_plan(self.plan)
@@ -362,12 +364,12 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         if is_global_main_process():
             gib = 2**30
             floor = (
-                f", floored at every_n_layers={candidate_policies(self.context.num_layers)[self.floor_index]}"
+                f", floored at {describe_policy(candidate_policies(self.context.num_layers)[self.floor_index])}"
                 if self.floor_index
                 else ""
             )
             logger.info(
-                f"Checkpointing plan at step {state.global_step}: every_n_layers={every_n} (0 = off{floor}), "
+                f"Checkpointing plan at step {state.global_step}: {describe_policy(every_n)} (0 = off{floor}), "
                 f"predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
                 f"checkpointed: peak {world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, one "
                 f"layer's activations {world.layer_recompute_bytes / gib:.3f} GiB)."
