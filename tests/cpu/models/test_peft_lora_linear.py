@@ -97,3 +97,7 @@ def test_the_patch_is_idempotent():
     patched = Linear.forward
     peft_adapters.patch_peft_lora_linear_forward()
     assert Linear.forward is patched and Linear.forward.__wrapped__ is not patched
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

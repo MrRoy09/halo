@@ -19,6 +19,7 @@ from peft.tuners.tuners_utils import BaseTunerLayer
 from peft.utils import ModulesToSaveWrapper
 
 from halo.kernels.lora_linear import lora_linear
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.module_tree import embedding_module, find_module_path
 
 # Exact types, as a subclass (torchao, Intel Neural Compressor) overrides the merge.
@@ -294,4 +295,4 @@ def patch_peft_lora_linear_forward() -> None:
         )
 
     setattr(forward, _FUSED_LORA_ATTR, True)
-    Linear.forward = forward
+    patch_layer_forward(Linear, forward)
