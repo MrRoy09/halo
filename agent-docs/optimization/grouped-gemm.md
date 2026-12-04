@@ -28,6 +28,8 @@ The launch saving and the memory saving come from different mechanisms. A MoE la
 
 Grouped GEMM collapses those to `P` nodes (Qwen3.6: 512 nodes become 2), so it leaves fewer saved-tensor buffers and less allocator fragmentation. The bytes those buffers hold are about the same either way, and the memory effect was not measured.
 
+The grouped wrapper saves each operand only for the gradient that reads it: the activations for the weight gradient, the weight for the activation gradient. Frozen experts therefore hold no routed activations through the backward, 0.84 GiB per layer pass at 16k tokens on Inkling-2-Mini.
+
 ## Grouped vs the loop path
 
 Grouped GEMM is faster in every measured cell below. Two things narrow its lead.

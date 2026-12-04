@@ -46,5 +46,20 @@ def test_int64_offsets_are_normalized_and_grads_keep_input_dtype():
     assert mat_b.grad is not None and mat_b.grad.dtype == torch.bfloat16
 
 
+@pytest.mark.parametrize("frozen", [0, 1])
+def test_a_frozen_operand_leaves_the_other_unsaved_and_its_gradient_unchanged(frozen):
+    operands = list(_inputs()[:2])
+    offs = _inputs()[2]
+    grouped_mm(*operands, offs=offs).float().sum().backward()
+    want = operands[1 - frozen].grad
+    operands = list(_inputs()[:2])
+    operands[frozen].requires_grad_(False)
+    out = grouped_mm(*operands, offs=offs)
+    saved = out.grad_fn.saved_tensors
+    assert saved[1 - frozen] is None and saved[frozen] is not None, "the frozen operand's gradient input was saved"
+    out.float().sum().backward()
+    torch.testing.assert_close(operands[1 - frozen].grad, want, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
