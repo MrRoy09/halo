@@ -37,9 +37,9 @@ def _reference(query, key, value, bias, sinks, first, valid, scale):
     return (probs @ value).transpose(1, 2).to(query.dtype)
 
 
-def _run(fn, inputs, grad):
+def _run(fn, inputs, grad, valid):
     inputs = [t.detach().clone().requires_grad_(t.is_floating_point()) for t in inputs]
-    out = fn(*inputs[:5], *inputs[5:7], HEAD_DIM**-0.5)
+    out = fn(*inputs[:6], valid, HEAD_DIM**-0.5)
     out.backward(grad)
     return [out.detach()] + [t.grad for t in inputs[:5]]
 
@@ -79,8 +79,9 @@ def test_the_kernel_is_the_reference(case):
     sinks = rand(batch, HEADS, length, 1, scale=2.0)
     grad = rand(batch, length, HEADS, HEAD_DIM)
     inputs = [query, key, value, bias, sinks, first, valid]
-    got = _run(relative_attention, inputs, grad)
-    want = _run(_reference, inputs, grad)
+    # The kernel takes None for a batch without padding, which selects its padding-free variant.
+    got = _run(relative_attention, inputs, grad, valid if case == "batch_padding" else None)
+    want = _run(_reference, inputs, grad, valid)
     for name, g, w in zip(("out", "dq", "dk", "dv", "dbias", "dsinks"), got, want, strict=True):
         assert g.shape == w.shape and g.dtype == w.dtype, f"{case} {name}: {g.shape}/{g.dtype} vs {w.shape}/{w.dtype}"
         rel = max_abs_rel_err(g.float(), w.float())

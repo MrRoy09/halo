@@ -138,7 +138,8 @@ def _runs_relative_attention(query: torch.Tensor) -> bool:
 def _row_bounds(
     position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Each row's first keys and non-padding keys, int32 ``[batch, seq]``, shared by every layer of the forward."""
+    """Each row's first keys and non-padding keys, int32 ``[batch, seq]`` (the latter None without a padding mask),
+    shared by every layer of the forward."""
     cache = getattr(position_ids, _BLOCK_MASKS_ATTR, None)
     if cache is None:
         cache = {}
@@ -148,10 +149,7 @@ def _row_bounds(
     if entry is not None and entry[0] is padding_mask:
         return entry[1]
     first = _first_keys(position_ids, window, batch, length).contiguous()
-    if padding_mask is None:
-        valid = torch.ones(batch, length, dtype=torch.int32, device=first.device)
-    else:
-        valid = padding_mask.bool().to(torch.int32).contiguous()
+    valid = None if padding_mask is None else padding_mask.bool().to(torch.int32).contiguous()
     cache[key] = (padding_mask, (first, valid))
     return first, valid
 
@@ -184,7 +182,7 @@ def _single_document_rows(
     position_ids: torch.Tensor,
     padding_mask: torch.Tensor | None,
     first: torch.Tensor,
-    valid: torch.Tensor,
+    valid: torch.Tensor | None,
     window: int | None,
     batch: int,
     length: int,
@@ -198,9 +196,11 @@ def _single_document_rows(
         return entry[1]
     index = torch.arange(length, device=first.device, dtype=first.dtype)
     edge = index - (window - 1) if window is not None else torch.zeros_like(index)
-    starts_at_edge = ((first == edge.clamp_min(0)) | (valid == 0)).all()
-    padding_at_end = (valid[:, 1:] <= valid[:, :-1]).all()
-    verdict = bool(starts_at_edge & padding_at_end)
+    at_edge = first == edge.clamp_min(0)
+    if valid is None:
+        verdict = bool(at_edge.all())
+    else:
+        verdict = bool((at_edge | (valid == 0)).all() & (valid[:, 1:] <= valid[:, :-1]).all())
     cache[key] = (padding_mask, verdict)
     return verdict
 

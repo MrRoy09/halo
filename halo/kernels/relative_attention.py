@@ -280,7 +280,9 @@ class _RelativeAttention(torch.autograd.Function):
         sinks = sinks.squeeze(-1).contiguous()
         out = torch.empty(batch, length, n_heads, head_dim, device=query.device, dtype=query.dtype)
         lse = torch.empty(batch, n_heads, length, device=query.device, dtype=torch.float32)
-        has_padding = not bool(valid.all())
+        # None when no key is padding: a host-side switch, as a read of the mask would sync every call.
+        has_padding = valid is not None
+        valid = first if valid is None else valid  # never read when HAS_PADDING is off
         meta = {
             "GROUP": n_heads // n_kv_heads, "D": head_dim, "EXTENT": extent, "DIAG": extent + _DIAG_PAD,
             "HAS_PADDING": has_padding,
@@ -354,14 +356,13 @@ def relative_attention(
     position_bias: torch.Tensor,
     sinks: torch.Tensor,
     first: torch.Tensor,
-    valid: torch.Tensor,
+    valid: torch.Tensor | None,
     scale: float,
 ) -> torch.Tensor:
     """``query`` ``[B, H, T, D]``, ``key``/``value`` ``[B, KV, T, D]``, ``position_bias`` ``[B, H, T, extent]`` with
     unit stride on its last axis, ``sinks`` ``[B, H, T, 1]``, ``first`` (each query's first key, nondecreasing along
-    a row) and ``valid`` (keys that are not padding) int32 ``[B, T]``. Returns ``[B, T, H, D]``."""
+    a row) and ``valid`` (keys that are not padding, None when none is) int32 ``[B, T]``. Returns ``[B, T, H, D]``."""
     if position_bias.stride(-1) != 1:
         raise ValueError(f"relative_attention reads the bias rows contiguously; got strides {position_bias.stride()}")
-    return _RelativeAttention.apply(
-        query, key, value, position_bias, sinks, first.contiguous(), valid.contiguous(), float(scale)
-    )
+    valid = None if valid is None else valid.contiguous()
+    return _RelativeAttention.apply(query, key, value, position_bias, sinks, first.contiguous(), valid, float(scale))

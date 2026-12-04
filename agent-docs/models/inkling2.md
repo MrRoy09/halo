@@ -172,6 +172,18 @@ transformers writes every Mini class as a copy of Inkling 2's, so a patch on an 
 
 `tests/cpu/models/test_inkling2_loop.py` checks the patches reach Mini's classes, the message read against upstream's eager attention, one expert call per pass and one recompute per call, the counts (from both callbacks), FLOPs with and without LoRA and layout per call, and the refusals. `tests/cpu/models/test_inkling2_loop_stock_parity.py` checks the patched model's logits and gradients against stock transformers in fp32.
 
+## CUDA graphs
+
+A short Inkling 2 step waits on the host: Inkling-2-Mini launches about 11,600 kernels per 1,024-token step, so on one B200 the step took 230 to 420 ms (by the host's clock) around 127 ms of GPU work. `halo/models/training_graphs.py` captures the text model's forward and backward once, from the input embeddings to the last hidden state, with `torch.cuda.make_graphed_callables`, and replays both on later steps; embedding, head, loss and optimizer stay eager. Both text models install it at patch time (`install_training_graphs`), and a step replays only where everything the capture assumed holds:
+
+- one process, training with gradients on, no KV cache, no requested hidden states or attentions;
+- 16-bit rows on `inkling2_relative_flex`, and Halo's EP layers in place of upstream's expert blocks, whose routing loop reads the host;
+- no decoder layer checkpointed, which on the reference row is where `gradient_checkpointing_plan` turns checkpointing off (1k to 4k tokens at batch 1);
+- no trainable parameter holding a gradient: a second forward before the optimizer step would accumulate into the graph's own gradient buffers;
+- each row one unpadded document, the one host sync of the check, and the captured shape.
+
+Any other call runs the model's own forward, and a new shape never captures again. A capture that fails, from a kernel that syncs or allocates outside it, raises; `HALO_TRAINING_GRAPHS=0` runs eager. The replay reads each parameter where the capture found it, which in-place optimizer updates keep. On the reference row's batch-1 points one B200 went from 4,709 to 7,751 tokens/s at 1k on a fast host (2,218 to 7,960 on a slow one), 4,622 to 11,413 at 2k and 8,390 to 13,883 at 4k, at a lower peak, since the graph's pool reuses activation memory. `tests/gpu/models/test_inkling2_training_graphs.py` holds graphed steps bit-identical to eager ones over in-place updates, and each step the graph does not fit to eager.
+
 ## Measured
 
 The DAPO-Math run below ran without gradient checkpointing on the decoder layers, so its forward and backward time is not a checkpointed run's. The examples' runs ran with it, TRL's default for GRPO.
@@ -190,4 +202,4 @@ The expert example, run the same way, peaked at 232.4 GiB allocated on its large
 
 The two examples as shipped, with the row cap and with degenerate groups dropped, also ran 16 steps each on the same GPUs. No row went over the cap, and `nvidia-smi` peaked at 227.7 GiB with attention LoRA and 244.5 GiB with expert LoRA.
 
-CPU coverage: `tests/cpu/models/test_inkling2_frozen_experts.py`, `tests/cpu/kernels/test_frozen_bank.py`, `tests/cpu/models/test_inkling2_block_residual_patch.py`. GPU gates: `test_ep_family_vs_reference.py --family inkling2_text` (with and without `--expert-tp-size 2`), `test_lazy_load_inkling2_frozen.py`, `test_lora_merged_save_resume.py --family inkling2_text`, `test_lora_frozen_banks_resume.py`, `test_frozen_bank_fused_dequant.py`, `test_inkling2_relative_flex.py`, `test_inkling2_block_residual.py`.
+CPU coverage: `tests/cpu/models/test_inkling2_frozen_experts.py`, `tests/cpu/kernels/test_frozen_bank.py`, `tests/cpu/models/test_inkling2_block_residual_patch.py`. GPU gates: `test_ep_family_vs_reference.py --family inkling2_text` (with and without `--expert-tp-size 2`), `test_lazy_load_inkling2_frozen.py`, `test_lora_merged_save_resume.py --family inkling2_text`, `test_lora_frozen_banks_resume.py`, `test_frozen_bank_fused_dequant.py`, `test_inkling2_relative_flex.py`, `test_inkling2_training_graphs.py`, `test_inkling2_block_residual.py`.

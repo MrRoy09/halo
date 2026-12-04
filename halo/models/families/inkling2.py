@@ -27,6 +27,7 @@ from halo.models.gradient_checkpointing_plan import PLANNED_BY_DEFAULT_ATTR
 from halo.models.head_transform import LINEAR_HEAD_FORWARD_ATTR
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
+from halo.models.training_graphs import install_training_graphs
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 # ``Inkling2TopKRouter``'s renormalization floor.
@@ -41,6 +42,9 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+# Upstream's expert blocks, which read their routing on the host; set on a text model: whether it still holds one.
+_UPSTREAM_MOE = (inkling2_modeling.Inkling2SparseMoeBlock, inkling2_loop_modeling.Inkling2LoopSparseMoeBlock)
+_UPSTREAM_MOE_ATTR = "_halo_upstream_moe"
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -462,6 +466,18 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         causal_lm.__init__ = _padded_head_init(causal_lm.__init__)
 
 
+def _capturable(model: nn.Module, embeds: torch.Tensor) -> bool:
+    """16-bit rows on Halo's relative-attention kernels, and expert layers swapped for Halo's: upstream's block
+    reads which experts a step routes to on the host. Compiled FlexAttention, fp32's, is not captured."""
+    if embeds.dtype not in (torch.bfloat16, torch.float16):
+        return False
+    if model.config._attn_implementation != INKLING2_RELATIVE_FLEX:
+        return False
+    if _UPSTREAM_MOE_ATTR not in model.__dict__:
+        model.__dict__[_UPSTREAM_MOE_ATTR] = any(isinstance(module, _UPSTREAM_MOE) for module in model.modules())
+    return not model.__dict__[_UPSTREAM_MOE_ATTR]
+
+
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
@@ -488,3 +504,6 @@ def apply_inkling2_patches() -> None:
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
     # Measured on Inkling-2-Mini's reference row: relaxing checkpointing where memory allows pays at every length.
     setattr(inkling2_loop_modeling.Inkling2LoopPreTrainedModel, PLANNED_BY_DEFAULT_ATTR, True)
+    # Inkling 2's layers launch many small kernels; where no layer is recomputed a graph replays them in one launch.
+    install_training_graphs(inkling2_modeling.Inkling2TextModel, _capturable)
+    install_training_graphs(inkling2_loop_modeling.Inkling2LoopTextModel, _capturable)
