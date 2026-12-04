@@ -5,17 +5,22 @@ runs Inkling 2's 200,058-token head about five times slower, forward and backwar
 import torch
 import torch.nn.functional as F
 
+# Set on the fp32 logits: the bf16 GEMM output they were cast from, equal to them, which a softcap keeps in their place.
+BF16_LOGITS_ATTR = "_halo_bf16_logits"
+
 
 class _PaddedHeadLogits(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, weight):
         vocab = weight.shape[0]
         ctx.save_for_backward(hidden, weight)
+        narrow = F.linear(hidden, F.pad(weight, (0, 0, 0, -vocab % 8)))[..., :vocab]
+        ctx.mark_non_differentiable(narrow)
         # The cast copies the first vocab columns out of the padded GEMM's output.
-        return F.linear(hidden, F.pad(weight, (0, 0, 0, -vocab % 8)))[..., :vocab].float()
+        return narrow.float(), narrow
 
     @staticmethod
-    def backward(ctx, grad_logits):
+    def backward(ctx, grad_logits, _):
         hidden, weight = ctx.saved_tensors
         vocab = weight.shape[0]
         width = vocab + -vocab % 8
@@ -36,4 +41,7 @@ def padded_head_logits(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tens
     padded GEMM may pick a kernel that sums in another order. Other weights take that expression as written."""
     if not weight.is_cuda or weight.dtype not in (torch.bfloat16, torch.float16) or weight.shape[0] % 8 == 0:
         return F.linear(hidden, weight).float()
-    return _PaddedHeadLogits.apply(hidden, weight)
+    logits, narrow = _PaddedHeadLogits.apply(hidden, weight)
+    if weight.dtype == torch.bfloat16:
+        setattr(logits, BF16_LOGITS_ATTR, narrow)
+    return logits
