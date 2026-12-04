@@ -13,7 +13,7 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 
 # Tiles (query rows, keys) and launch options per kernel.
 _FWD = {"BLOCK_M": 128, "BLOCK_N": 128, "num_warps": 8, "num_stages": 2}
-_DQ = {"BLOCK_M": 128, "BLOCK_N": 128, "num_warps": 8, "num_stages": 1}
+_DQ = {"BLOCK_M": 128, "BLOCK_N": 64, "num_warps": 8, "num_stages": 2}
 _DKV = {"BLOCK_M": 64, "BLOCK_N": 128, "num_warps": 8, "num_stages": 2}
 # Columns past distance zero in each skewed row: a tile's keys reach at most this far past its first query.
 _DIAG_PAD = max(_FWD["BLOCK_M"], _DQ["BLOCK_M"], _DKV["BLOCK_N"])
@@ -261,9 +261,9 @@ def _rows_by_length(t: torch.Tensor) -> torch.Tensor:
 
 def _launch_move_bias(compact: torch.Tensor, skewed: torch.Tensor, first: torch.Tensor, unskew: bool) -> None:
     batch, n_heads, length, extent = compact.shape
-    _move_bias[(triton.cdiv(length, 16), batch * n_heads)](
+    _move_bias[(triton.cdiv(length, 4), batch * n_heads)](
         compact, skewed, first, *compact.stride()[:3], *skewed.stride()[:2], length, n_heads,
-        EXTENT=extent, DIAG=extent + _DIAG_PAD, UNSKEW=unskew, BLOCK_T=16, BLOCK_E=128,
+        EXTENT=extent, DIAG=extent + _DIAG_PAD, UNSKEW=unskew, BLOCK_T=4, BLOCK_E=512, num_warps=4,
     )  # fmt: skip
 
 
