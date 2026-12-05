@@ -57,6 +57,7 @@ def _fwd_kernel(
     weight_ptr,
     positions_ptr,
     mask_ptr,
+    addend_ptr,
     out_ptr,
     seq,
     hidden,
@@ -65,6 +66,7 @@ def _fwd_kernel(
     K: tl.constexpr,
     HAS_POSITIONS: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    HAS_ADDEND: tl.constexpr,
     BLOCK_C: tl.constexpr,
     TOKENS: tl.constexpr,
 ):
@@ -84,7 +86,11 @@ def _fwd_kernel(
         acc += w[None, :] * src.to(w_dtype).to(tl.float32)
     in_seq = (t < seq)[:, None] & c_in[None, :]
     x = tl.load(x_ptr + rows, mask=in_seq, other=0.0).to(tl.float32)
-    tl.store(out_ptr + rows, (acc.to(w_dtype).to(tl.float32) + x) * scale, mask=in_seq)
+    # Rounded to the input's dtype before the addend joins it in fp32, whatever dtype holds the output.
+    out = ((acc.to(w_dtype).to(tl.float32) + x) * scale).to(x_ptr.dtype.element_ty).to(tl.float32)
+    if HAS_ADDEND:
+        out += tl.load(addend_ptr + rows, mask=in_seq, other=0.0).to(tl.float32)
+    tl.store(out_ptr + rows, out.to(out_ptr.dtype.element_ty), mask=in_seq)
 
 
 @triton.jit(do_not_specialize=["seq"])
@@ -94,6 +100,7 @@ def _bwd_kernel(
     positions_ptr,
     mask_ptr,
     dx_ptr,
+    daddend_ptr,
     seq,
     hidden,
     stride_pb,
@@ -101,6 +108,7 @@ def _bwd_kernel(
     K: tl.constexpr,
     HAS_POSITIONS: tl.constexpr,
     HAS_MASK: tl.constexpr,
+    HAS_ADDEND: tl.constexpr,
     BLOCK_C: tl.constexpr,
     TOKENS: tl.constexpr,
 ):
@@ -110,19 +118,24 @@ def _bwd_kernel(
     cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
     c_in = cols < hidden
     w_dtype = weight_ptr.dtype.element_ty
+    # A gradient wider than the input is rounded to the input's dtype first, as the cast it replaces rounds it.
+    x_dtype = dx_ptr.dtype.element_ty
     rows = (b * seq + u)[:, None] * hidden + cols[None, :]
     acc = tl.zeros((TOKENS, BLOCK_C), dtype=tl.float32)
     for lag in tl.static_range(K):
         valid = _tap_valid(positions_ptr, b, u + lag, seq, lag, stride_pb, HAS_POSITIONS)
-        g = tl.load(dout_ptr + rows + lag * hidden, mask=valid[:, None] & c_in[None, :], other=0.0).to(tl.float32)
+        g = tl.load(dout_ptr + rows + lag * hidden, mask=valid[:, None] & c_in[None, :], other=0.0)
+        g = g.to(x_dtype).to(tl.float32)
         w = tl.load(weight_ptr + cols * K + (K - 1 - lag), mask=c_in, other=0.0).to(tl.float32)
         acc += w[None, :] * (g * scale).to(w_dtype).to(tl.float32)
     through = acc.to(w_dtype).to(tl.float32)
     if HAS_MASK:
         through = through * tl.load(mask_ptr + b * seq + u, mask=u < seq, other=0.0).to(tl.float32)[:, None]
     in_seq = (u < seq)[:, None] & c_in[None, :]
-    g_u = tl.load(dout_ptr + rows, mask=in_seq, other=0.0).to(tl.float32)
-    tl.store(dx_ptr + rows, through + g_u * scale, mask=in_seq)
+    g_u = tl.load(dout_ptr + rows, mask=in_seq, other=0.0)
+    if HAS_ADDEND:
+        tl.store(daddend_ptr + rows, g_u.to(daddend_ptr.dtype.element_ty), mask=in_seq)
+    tl.store(dx_ptr + rows, through + g_u.to(x_dtype).to(tl.float32) * scale, mask=in_seq)
 
 
 def _grid(batch: int, seq: int, hidden: int) -> tuple[int, int, int]:
@@ -131,12 +144,12 @@ def _grid(batch: int, seq: int, hidden: int) -> tuple[int, int, int]:
 
 class _ShortConvolution(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, weight, positions, mask):
+    def forward(ctx, x, weight, positions, mask, addend, out_dtype):
         x = x.contiguous()
         batch, seq, hidden = x.shape
         kernel_size = weight.shape[-1]
         weight = weight.contiguous()
-        out = torch.empty_like(x)
+        out = torch.empty_like(x, dtype=out_dtype)
         args = (
             seq,
             hidden,
@@ -146,10 +159,21 @@ class _ShortConvolution(torch.autograd.Function):
         flags = {"K": kernel_size, "HAS_POSITIONS": positions is not None, "HAS_MASK": mask is not None}
         if x.numel():
             _fwd_kernel[_grid(batch, seq, hidden)](
-                x, weight, positions, mask, out, *args, **flags, BLOCK_C=_BLOCK_C, TOKENS=_TOKENS
+                x,
+                weight,
+                positions,
+                mask,
+                None if addend is None else addend.contiguous(),
+                out,
+                *args,
+                **flags,
+                HAS_ADDEND=addend is not None,
+                BLOCK_C=_BLOCK_C,
+                TOKENS=_TOKENS,
             )
         ctx.save_for_backward(weight, positions, mask)
-        ctx.args, ctx.flags, ctx.shape = args, flags, x.shape
+        ctx.args, ctx.flags, ctx.shape, ctx.dtype = args, flags, x.shape, x.dtype
+        ctx.addend_dtype = addend.dtype if ctx.needs_input_grad[4] else None
         return out
 
     @staticmethod
@@ -157,24 +181,45 @@ class _ShortConvolution(torch.autograd.Function):
         weight, positions, mask = ctx.saved_tensors
         batch, seq, hidden = ctx.shape
         grad_out = grad_out.contiguous()
-        dx = torch.empty_like(grad_out)
+        dx = torch.empty_like(grad_out, dtype=ctx.dtype)
+        daddend = None if ctx.addend_dtype is None else torch.empty_like(grad_out, dtype=ctx.addend_dtype)
         if grad_out.numel():
             _bwd_kernel[_grid(batch, seq, hidden)](
-                grad_out, weight, positions, mask, dx, *ctx.args, **ctx.flags, BLOCK_C=_BLOCK_C, TOKENS=_TOKENS
+                grad_out,
+                weight,
+                positions,
+                mask,
+                dx,
+                daddend,
+                *ctx.args,
+                **ctx.flags,
+                HAS_ADDEND=daddend is not None,
+                BLOCK_C=_BLOCK_C,
+                TOKENS=_TOKENS,
             )
-        return dx, None, None, None
+        return dx, None, None, None, daddend, None
 
 
 def short_convolution(
-    x: torch.Tensor, weight: torch.Tensor, positions: torch.Tensor | None, mask: torch.Tensor | None
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    positions: torch.Tensor | None,
+    mask: torch.Tensor | None,
+    addend: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """The fused convolution of CUDA ``x`` ``[batch, seq, hidden]`` by a frozen ``weight`` ``[hidden, K]``: it computes
-    no weight gradient, and raises on a weight that trains."""
+    no weight gradient, and raises on a weight that trains. With ``addend`` or ``out_dtype`` it returns
+    ``(addend.float() + convolution.float()).to(out_dtype)``, the residual sum a decoder layer makes of its output, in
+    the same launch: neither the casts nor the sum run as kernels of their own, in either direction."""
     if weight.requires_grad:
         raise ValueError(
             "short_convolution computes no weight gradient; run the module's own forward for a trained weight"
         )
-    return _ShortConvolution.apply(x, weight, positions, None if mask is None else mask.float().contiguous())
+    if addend is not None and addend.shape != x.shape:
+        raise ValueError(f"short_convolution sums an addend of its input's shape, got {addend.shape} for {x.shape}")
+    mask = None if mask is None else mask.float().contiguous()
+    return _ShortConvolution.apply(x, weight, positions, mask, addend, out_dtype or x.dtype)
 
 
 @triton.jit(do_not_specialize=["seq"])

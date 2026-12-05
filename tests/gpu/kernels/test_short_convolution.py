@@ -79,6 +79,31 @@ def test_the_kernel_is_the_reference(case, weight_dtype, act_dtype):
         assert rel < tol, f"{case} w={weight_dtype} x={act_dtype} {name} rel {rel:.2e}"
 
 
+def test_the_fused_residual_sum_is_the_eager_one(addend_dtype, out_dtype):
+    """A decoder layer sums the convolution's bf16 output with a residual in fp32 and casts the sum: the convolution
+    handed the residual returns those bits, and hands both inputs the gradients the eager casts and sum would."""
+    torch.manual_seed(0)
+    module = Inkling2LoopShortConvolution(HIDDEN, KERNEL, layer_idx=0, conv_idx=2).cuda().to(torch.bfloat16)
+    module.conv1d.weight.requires_grad_(False)
+    module.document_positions = _packed_positions(SEQ, (5, 6, 8, 300, 301, 650))
+    x = (torch.randn(1, SEQ, HIDDEN, device="cuda") * 3).bfloat16()
+    addend = None if addend_dtype is None else (torch.randn(1, SEQ, HIDDEN, device="cuda") * 3).to(addend_dtype)
+    grad = torch.randn(1, SEQ, HIDDEN, device="cuda").to(out_dtype)  # in fp32, off the bf16 grid
+
+    def run(fused):
+        inputs = [t.clone().requires_grad_() for t in (x, addend) if t is not None]
+        if fused:
+            out = FUSED(module, inputs[0], addend=(inputs[1:] or [None])[0], out_dtype=out_dtype)
+        else:
+            out = FUSED(module, inputs[0]).float()
+            out = (out if addend is None else inputs[1].float() + out).to(out_dtype)
+        out.backward(grad)
+        return [out.detach(), *(t.grad for t in inputs)]
+
+    for name, got, want in zip(("out", "dx", "daddend"), run(True), run(False), strict=False):
+        assert got.dtype == want.dtype and torch.equal(got, want), f"{name} differs from the eager sum"
+
+
 def test_the_packed_case_reaches_across_documents_without_the_cut():
     """The packed rows above put taps across document starts: the unmasked convolution differs from the reference."""
     torch.manual_seed(0)
@@ -161,6 +186,16 @@ def run(ctx) -> dict:
         checks, "packed_case_crosses_documents", test_the_packed_case_reaches_across_documents_without_the_cut
     )
     record_check(checks, "trained_weight_runs_module_forward", test_a_trained_weight_runs_the_modules_forward)
+    for addend_dtype, out_dtype in (
+        (None, torch.float32),
+        (torch.bfloat16, torch.float32),
+        (torch.float32, torch.bfloat16),
+    ):
+        record_check(
+            checks,
+            f"fused_residual_sum_is_eager[{addend_dtype}-{out_dtype}]",
+            lambda a=addend_dtype, o=out_dtype: test_the_fused_residual_sum_is_the_eager_one(a, o),
+        )
     for case in CASES:
         for weight_dtype, act_dtype in dtypes:
             record_check(

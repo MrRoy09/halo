@@ -163,15 +163,84 @@ def _relative_position_bias_forward(upstream):
     return forward
 
 
-def _decoder_layer_forward(upstream):
-    """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
-    short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache), and on each weighted
-    norm the layer's input dtype, which upstream casts the norm's fp32 output to. Set per layer call, so a
-    gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer."""
+def _sliding_attention(self, hidden_states, block_states, messages, **attention):
+    dtype = hidden_states.dtype
+    if self.attention_input is not None:
+        hidden_states = self.attention_input(block_states, hidden_states)[0]
+    return self.self_attn(hidden_states=self.input_layernorm(hidden_states).to(dtype), **attention)[0]
+
+
+def _full_attention(self, hidden_states, block_states, messages, **attention):
+    dtype = hidden_states.dtype
+    query = key = value = hidden_states
+    if self.attention_input is not None:
+        query, key, value = self.attention_input(block_states, hidden_states)
+    return self.self_attn(
+        hidden_states=self.q_input_layernorm(query).to(dtype),
+        key_hidden_states=self.k_input_layernorm(key).to(dtype),
+        value_hidden_states=self.v_input_layernorm(value).to(dtype),
+        **attention,
+    )[0]
+
+
+def _sliding_loop_attention(self, hidden_states, block_states, messages, **attention):
+    dtype = hidden_states.dtype
+    hidden_states = self.attention_input(block_states, hidden_states)[0]
+    if messages is None:
+        query = key = value = self.input_layernorm(hidden_states)
+    else:
+        query = self.input_layernorm(self.q_message_gate(hidden_states, messages[0]))
+        key = self.input_layernorm(self.k_message_gate(hidden_states, messages[1]))
+        value = self.input_layernorm(self.v_message_gate(hidden_states, messages[2]))
+    return self.self_attn(
+        hidden_states=query.to(dtype),
+        key_hidden_states=key.to(dtype),
+        value_hidden_states=value.to(dtype),
+        **attention,
+    )[0]
+
+
+def _full_loop_attention(self, hidden_states, block_states, messages, **attention):
+    dtype = hidden_states.dtype
+    query, key, value = self.attention_input(block_states, hidden_states)
+    if messages is not None:
+        query = self.q_message_gate(query, messages[0])
+        key = self.k_message_gate(key, messages[1])
+        value = self.v_message_gate(value, messages[2])
+    return self.self_attn(
+        hidden_states=self.q_input_layernorm(query).to(dtype),
+        key_hidden_states=self.k_input_layernorm(key).to(dtype),
+        value_hidden_states=self.v_input_layernorm(value).to(dtype),
+        **attention,
+    )[0]
+
+
+# Each decoder layer kind's attention as its upstream forward runs it, from the layer's input to the attention's
+# output, and the parameters that forward takes.
+_PLAIN_LAYER = ("self", "hidden_states", "block_states", "attention_mask", "relative_distance", "conv_mask", "cache")
+_LOOP_LAYER = (*_PLAIN_LAYER[:3], "messages", *_PLAIN_LAYER[3:], "cache_offset")
+_LAYER_ATTENTION = {
+    "SlidingDecoderLayer": (_sliding_attention, (*_PLAIN_LAYER, "kwargs")),
+    "FullDecoderLayer": (_full_attention, (*_PLAIN_LAYER, "kwargs")),
+    "SlidingLoopDecoderLayer": (_sliding_loop_attention, (*_LOOP_LAYER, "kwargs")),
+    "FullLoopDecoderLayer": (_full_loop_attention, (*_LOOP_LAYER, "kwargs")),
+}
+
+
+def _decoder_layer_forward(upstream, attend):
+    """The upstream decoder layer with each of its two residual sums, and the casts around it, made by the short
+    convolution whose output it adds: ``attend`` runs the layer kind's attention and the rest is every kind's. It sets
+    what the layer's patched modules read for this call: whether the relative logits stay compact, on each short
+    convolution the ``position_ids`` of a full-sequence forward (None under a KV cache), and on each weighted norm the
+    layer's input dtype, which upstream casts the norm's fp32 output to. Set per layer call, so a gradient-checkpoint
+    recompute, which calls the layer again, sets it too, as does each pass of a looped layer."""
+    parameters = inspect.signature(inspect.unwrap(upstream)).parameters
+    # The keywords upstream's forward fills when its caller leaves them out, and hands on by name.
+    defaults = {name: p.default for name, p in parameters.items() if p.default is not p.empty and name != "messages"}
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
-    def forward(self, *args, **kwargs):
+    def forward(self, hidden_states, block_states, messages=None, **kwargs):
         attention = self.self_attn
         attention.relative_position_bias.emits_compact_logits = (
             attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
@@ -186,11 +255,27 @@ def _decoder_layer_forward(upstream):
         for convolution in convolutions:
             convolution.document_positions = positions
         norms = [getattr(self, name) for name in _CAST_NORMS if hasattr(self, name)]
-        hidden_states = args[0] if args else kwargs["hidden_states"]
+        dtype = hidden_states.dtype
         for norm in norms:
-            setattr(norm, OUTPUT_DTYPE_ATTR, hidden_states.dtype)
+            setattr(norm, OUTPUT_DTYPE_ATTR, dtype)
+        # Upstream hands the convolutions every keyword but the attention's own two.
+        convolved = {**defaults, **kwargs}
+        attended = {name: convolved.pop(name) for name in ("attention_mask", "relative_distance")}
+        # One unbind, as upstream's: a second would stack a second gradient of the messages.
+        gates = None if messages is None else messages.unbind(-2)
         try:
-            return upstream(self, *args, **kwargs)
+            states = attend(self, hidden_states, block_states, gates, **attended, **convolved)
+            boundary = self.is_block_boundary
+            residual = self.post_attention_convolution(
+                states, addend=None if boundary else hidden_states, out_dtype=torch.float32, **convolved
+            )
+            if boundary:
+                block_states = torch.cat([block_states, hidden_states.unsqueeze(-2)], dim=-2)
+            states = self.mlp_input(block_states, residual)[0]
+            if gates is not None:
+                states = self.mlp_message_gate(states, gates[3])
+            states = self.mlp(self.post_attention_layernorm(states).to(dtype))
+            return self.post_mlp_convolution(states, addend=residual, out_dtype=dtype, **convolved)
         finally:
             for convolution in convolutions:
                 convolution.document_positions = None
@@ -292,10 +377,24 @@ def _kernel_positions(module: nn.Module, hidden_states: torch.Tensor) -> torch.T
 
 def _fused_short_convolution_forward(fallback):
     """The fused convolution for a full-sequence forward of a frozen, bias-free convolution on CUDA, its taps stopped at
-    document starts as ``fallback``'s are; ``fallback`` otherwise (a KV cache, a trained weight, the CPU)."""
+    document starts as ``fallback``'s are; ``fallback`` otherwise (a KV cache, a trained weight, the CPU). Either
+    returns ``(addend.float() + convolution.float()).to(out_dtype)`` for a decoder layer that passes them, its residual
+    sum, which the fused convolution makes in its own launch."""
 
     @takes_legacy_cache_names
-    def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+    @functools.wraps(fallback)  # reads as the upstream signature, which a second apply verifies again
+    def forward(
+        self,
+        hidden_states,
+        dynamic_input=None,
+        cache=None,
+        conv_mask=None,
+        cache_offset=0,
+        *,
+        addend=None,
+        out_dtype=None,
+        **kwargs,
+    ):
         weight = self.conv1d.weight
         fusable = (
             cache is None
@@ -305,7 +404,7 @@ def _fused_short_convolution_forward(fallback):
             and (conv_mask is None or conv_mask.dim() == 2)
         )
         if not fusable:
-            return fallback(
+            out = fallback(
                 self,
                 hidden_states,
                 dynamic_input,
@@ -314,7 +413,11 @@ def _fused_short_convolution_forward(fallback):
                 cache_offset=cache_offset,
                 **kwargs,
             )
-        return short_convolution(hidden_states, weight.squeeze(1), _kernel_positions(self, hidden_states), conv_mask)
+            if addend is not None:
+                out = addend.float() + out.float()
+            return out.to(out_dtype or out.dtype)
+        positions = _kernel_positions(self, hidden_states)
+        return short_convolution(hidden_states, weight.squeeze(1), positions, conv_mask, addend, out_dtype)
 
     return forward
 
@@ -555,7 +658,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     )
     for name in decoder_layers:
         layer = cls(name)
-        patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+        attend, parameters = _LAYER_ATTENTION[name]
+        verify_upstream_parameters(inspect.unwrap(layer.forward), parameters, "_decoder_layer_forward")
+        patch_layer_forward(layer, _decoder_layer_forward(layer.forward, attend))
     for name in _CAUSAL_LM_PARAMETERS:
         causal_lm = cls(name)
         causal_lm.__init__ = _padded_head_init(causal_lm.__init__)
