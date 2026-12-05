@@ -11,14 +11,15 @@ import triton
 import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
+from halo.kernels.rms_norm import row_pieces
+
 # Elements per program of the elementwise kernels.
 _BLOCK = 1024
 # The gated blend's tile: 128 columns divide the hidden width of 2304.
 _BLEND_ROWS = 8
 _BLEND_COLS = 128
 _BLEND_WARPS = 4
-# Rows and warps per program of the blend that norms its rows. A program holds a row as its largest power-of-two
-# head and the tail after it, so a width of 2304 runs 2048 + 256 lanes and none of a 4096-lane block's idle ones.
+# Rows and warps per program of the blend that norms its rows, each held as its ``row_pieces``.
 _NORMED_BLEND = {"ROWS": 1, "num_warps": 8}
 
 
@@ -42,16 +43,20 @@ def sigmoid_gate_eager(attn: torch.Tensor, gate_logits: torch.Tensor) -> torch.T
 # The row count changes every step; specialized, each class of it would compile its own binary.
 @triton.jit(do_not_specialize=["n_rows"])
 def _normed_pair_fwd_kernel(
-    hidden_ptr, message_ptr, out_ptr, n_rows, width, stride_h, stride_m, eps, BLOCK: tl.constexpr
+    hidden_ptr, message_ptr, out_ptr, n_rows, width, stride_h, stride_m, eps, HEAD: tl.constexpr, TAIL: tl.constexpr
 ):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, BLOCK)
-    mask = cols < width
+    head = tl.arange(0, HEAD)
+    tail = HEAD + tl.arange(0, TAIL)
+    in_tail = tail < width
     for half in tl.static_range(2):
         src = hidden_ptr + row * stride_h if half == 0 else message_ptr + row * stride_m
-        x = tl.load(src + cols, mask=mask, other=0.0).to(tl.float32)
-        y = x * tl.rsqrt(tl.sum(x * x) / width + eps)
-        tl.store(out_ptr + row * 2 * width + half * width + cols, y, mask=mask)
+        dst = out_ptr + row * 2 * width + half * width
+        x_head = tl.load(src + head).to(tl.float32)
+        x_tail = tl.load(src + tail, mask=in_tail, other=0.0).to(tl.float32)
+        r = tl.rsqrt((tl.sum(x_head * x_head) + tl.sum(x_tail * x_tail)) / width + eps)
+        tl.store(dst + head, x_head * r)
+        tl.store(dst + tail, x_tail * r, mask=in_tail)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -69,23 +74,31 @@ def _normed_pair_bwd_kernel(
     stride_m,
     eps,
     CARRIES: tl.constexpr,
-    BLOCK: tl.constexpr,
+    HEAD: tl.constexpr,
+    TAIL: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, BLOCK)
-    mask = cols < width
+    head = tl.arange(0, HEAD)
+    tail = HEAD + tl.arange(0, TAIL)
+    in_tail = tail < width
     for half in tl.static_range(2):
         src = hidden_ptr + row * stride_h if half == 0 else message_ptr + row * stride_m
-        dst = dhidden_ptr if half == 0 else dmessage_ptr
-        x = tl.load(src + cols, mask=mask, other=0.0).to(tl.float32)
-        dy = tl.load(dout_ptr + row * 2 * width + half * width + cols, mask=mask, other=0.0).to(tl.float32)
-        r = tl.rsqrt(tl.sum(x * x) / width + eps)
-        y = x * r
-        dx = r * (dy - y * tl.sum(dy * y) / width)
+        dy = dout_ptr + row * 2 * width + half * width
+        dst = (dhidden_ptr if half == 0 else dmessage_ptr) + row * width
+        x_head = tl.load(src + head).to(tl.float32)
+        x_tail = tl.load(src + tail, mask=in_tail, other=0.0).to(tl.float32)
+        dy_head = tl.load(dy + head).to(tl.float32)
+        dy_tail = tl.load(dy + tail, mask=in_tail, other=0.0).to(tl.float32)
+        r = tl.rsqrt((tl.sum(x_head * x_head) + tl.sum(x_tail * x_tail)) / width + eps)
+        y_head, y_tail = x_head * r, x_tail * r
+        projection = (tl.sum(dy_head * y_head) + tl.sum(dy_tail * y_tail)) / width
+        dx_head, dx_tail = r * (dy_head - y_head * projection), r * (dy_tail - y_tail * projection)
         if CARRIES:
-            carried = carried_h_ptr if half == 0 else carried_m_ptr
-            dx += tl.load(carried + row * width + cols, mask=mask, other=0.0).to(tl.float32)
-        tl.store(dst + row * width + cols, dx, mask=mask)
+            carried = (carried_h_ptr if half == 0 else carried_m_ptr) + row * width
+            dx_head += tl.load(carried + head).to(tl.float32)
+            dx_tail += tl.load(carried + tail, mask=in_tail, other=0.0).to(tl.float32)
+        tl.store(dst + head, dx_head)
+        tl.store(dst + tail, dx_tail, mask=in_tail)
 
 
 @triton.jit
@@ -294,7 +307,7 @@ class _NormedPair(torch.autograd.Function):
         out = torch.empty(h.shape[0], 2 * width, device=h.device, dtype=dtype)
         if h.shape[0]:
             _normed_pair_fwd_kernel[(h.shape[0],)](
-                h, m, out, h.shape[0], width, h.stride(0), m.stride(0), eps, BLOCK=triton.next_power_of_2(width)
+                h, m, out, h.shape[0], width, h.stride(0), m.stride(0), eps, **row_pieces(width)
             )
         ctx.save_for_backward(h, m)
         ctx.eps, ctx.shapes = eps, (hidden.shape, message.shape)
@@ -325,7 +338,7 @@ class _NormedPair(torch.autograd.Function):
                 m.stride(0),
                 ctx.eps,
                 CARRIES=carries,
-                BLOCK=triton.next_power_of_2(h.shape[1]),
+                **row_pieces(h.shape[1]),
             )
         grads = [dh.view(ctx.shapes[0]), dm.view(ctx.shapes[1])]
         if not carries:
@@ -376,11 +389,10 @@ class _NormedGatedBlend(torch.autograd.Function):
         h, m = _as_rows(hidden), _as_rows(message)
         logits = [t.contiguous().view(h.shape) for t in (forget_logits, gain_logits)]
         out = torch.empty(h.shape, device=h.device, dtype=dtype)
-        head = 1 << (h.shape[1].bit_length() - 1)
         ctx.launch = (
             (triton.cdiv(h.shape[0], _NORMED_BLEND["ROWS"]),),
             (*h.shape, h.stride(0), m.stride(0), eps),
-            {"HEAD": head, "TAIL": triton.next_power_of_2(max(h.shape[1] - head, 1)), **_NORMED_BLEND},
+            {**row_pieces(h.shape[1]), **_NORMED_BLEND},
         )
         grid, args, tile = ctx.launch
         if h.shape[0]:
