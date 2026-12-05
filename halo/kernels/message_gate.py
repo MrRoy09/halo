@@ -17,6 +17,9 @@ _BLOCK = 1024
 _BLEND_ROWS = 8
 _BLEND_COLS = 128
 _BLEND_WARPS = 4
+# Rows and warps per program of the blend that norms its rows. A program holds a row as its largest power-of-two
+# head and the tail after it, so a width of 2304 runs 2048 + 256 lanes and none of a 4096-lane block's idle ones.
+_NORMED_BLEND = {"ROWS": 1, "num_warps": 8}
 
 
 def normed_pair_eager(hidden: torch.Tensor, message: torch.Tensor, eps: float, dtype: torch.dtype) -> torch.Tensor:
@@ -170,6 +173,110 @@ def _sigmoid_gate_bwd_kernel(attn_ptr, gate_ptr, dout_ptr, dattn_ptr, dgate_ptr,
     tl.store(dgate_ptr + offs, dout * a * s * (1 - s), mask=mask)
 
 
+@triton.jit
+def _blended_row(hidden_ptr, message_ptr, forget_ptr, gain_ptr, row, width, stride_h, stride_m, cols, mask):
+    """One row's inputs and blend in fp32: ``h``, ``m``, ``tanh(forget)``, ``tanh(gain)`` and the blend."""
+    h = tl.load(hidden_ptr + row * stride_h + cols, mask=mask, other=0.0).to(tl.float32)
+    m = tl.load(message_ptr + row * stride_m + cols, mask=mask, other=0.0).to(tl.float32)
+    f = tanh(tl.load(forget_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32))
+    g = tanh(tl.load(gain_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32))
+    return h, m, f, g, (1 - f) * h + g * m
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _normed_blend_fwd_kernel(
+    hidden_ptr,
+    message_ptr,
+    forget_ptr,
+    gain_ptr,
+    weight_ptr,
+    out_ptr,
+    n_rows,
+    width,
+    stride_h,
+    stride_m,
+    eps,
+    HEAD: tl.constexpr,
+    TAIL: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    head = tl.arange(0, HEAD)
+    tail = HEAD + tl.arange(0, TAIL)
+    w_head = tl.load(weight_ptr + head, mask=head < width, other=0.0).to(tl.float32)
+    w_tail = tl.load(weight_ptr + tail, mask=tail < width, other=0.0).to(tl.float32)
+    for r in tl.static_range(ROWS):
+        row = tl.program_id(0).to(tl.int64) * ROWS + r
+        in_head, in_tail = (head < width) & (row < n_rows), (tail < width) & (row < n_rows)
+        _, _, _, _, b_head = _blended_row(
+            hidden_ptr, message_ptr, forget_ptr, gain_ptr, row, width, stride_h, stride_m, head, in_head
+        )
+        _, _, _, _, b_tail = _blended_row(
+            hidden_ptr, message_ptr, forget_ptr, gain_ptr, row, width, stride_h, stride_m, tail, in_tail
+        )
+        rstd = tl.rsqrt((tl.sum(b_head * b_head) + tl.sum(b_tail * b_tail)) / width + eps)
+        out = out_ptr + row * width
+        tl.store(out + head, (b_head * rstd * w_head).to(out_ptr.dtype.element_ty), mask=in_head)
+        tl.store(out + tail, (b_tail * rstd * w_tail).to(out_ptr.dtype.element_ty), mask=in_tail)
+
+
+@triton.jit
+def _store_blend_grads(dh_ptr, dm_ptr, dforget_ptr, dgain_ptr, offs, mask, h, m, f, g, b, dy, rstd, projection):
+    """The four input gradients of one piece of a row, from the gradient ``dy`` over its weighted norm's input."""
+    db = rstd * dy - b * (rstd * rstd * rstd) * projection
+    tl.store(dh_ptr + offs, (1 - f) * db, mask=mask)
+    tl.store(dm_ptr + offs, g * db, mask=mask)
+    tl.store(dforget_ptr + offs, -h * db * (1 - f * f), mask=mask)
+    tl.store(dgain_ptr + offs, m * db * (1 - g * g), mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _normed_blend_bwd_kernel(
+    hidden_ptr,
+    message_ptr,
+    forget_ptr,
+    gain_ptr,
+    weight_ptr,
+    dout_ptr,
+    dh_ptr,
+    dm_ptr,
+    dforget_ptr,
+    dgain_ptr,
+    n_rows,
+    width,
+    stride_h,
+    stride_m,
+    eps,
+    HEAD: tl.constexpr,
+    TAIL: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    head = tl.arange(0, HEAD)
+    tail = HEAD + tl.arange(0, TAIL)
+    w_head = tl.load(weight_ptr + head, mask=head < width, other=0.0).to(tl.float32)
+    w_tail = tl.load(weight_ptr + tail, mask=tail < width, other=0.0).to(tl.float32)
+    for r in tl.static_range(ROWS):
+        row = tl.program_id(0).to(tl.int64) * ROWS + r
+        in_head, in_tail = (head < width) & (row < n_rows), (tail < width) & (row < n_rows)
+        h1, m1, f1, g1, b1 = _blended_row(
+            hidden_ptr, message_ptr, forget_ptr, gain_ptr, row, width, stride_h, stride_m, head, in_head
+        )
+        h2, m2, f2, g2, b2 = _blended_row(
+            hidden_ptr, message_ptr, forget_ptr, gain_ptr, row, width, stride_h, stride_m, tail, in_tail
+        )
+        dy1 = tl.load(dout_ptr + row * width + head, mask=in_head, other=0.0).to(tl.float32) * w_head
+        dy2 = tl.load(dout_ptr + row * width + tail, mask=in_tail, other=0.0).to(tl.float32) * w_tail
+        rstd = tl.rsqrt((tl.sum(b1 * b1) + tl.sum(b2 * b2)) / width + eps)
+        projection = (tl.sum(dy1 * b1) + tl.sum(dy2 * b2)) / width
+        _store_blend_grads(
+            dh_ptr, dm_ptr, dforget_ptr, dgain_ptr, row * width + head, in_head, h1, m1, f1, g1, b1, dy1, rstd,
+            projection,
+        )  # fmt: skip
+        _store_blend_grads(
+            dh_ptr, dm_ptr, dforget_ptr, dgain_ptr, row * width + tail, in_tail, h2, m2, f2, g2, b2, dy2, rstd,
+            projection,
+        )  # fmt: skip
+
+
 def _flat_grid(n: int) -> tuple[int]:
     return (triton.cdiv(n, _BLOCK),)
 
@@ -263,6 +370,38 @@ class _GatedBlend(torch.autograd.Function):
         return tuple(g.view(ctx.shape) for g in grads)
 
 
+class _NormedGatedBlend(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden, message, forget_logits, gain_logits, weight, eps, dtype):
+        h, m = _as_rows(hidden), _as_rows(message)
+        logits = [t.contiguous().view(h.shape) for t in (forget_logits, gain_logits)]
+        out = torch.empty(h.shape, device=h.device, dtype=dtype)
+        head = 1 << (h.shape[1].bit_length() - 1)
+        ctx.launch = (
+            (triton.cdiv(h.shape[0], _NORMED_BLEND["ROWS"]),),
+            (*h.shape, h.stride(0), m.stride(0), eps),
+            {"HEAD": head, "TAIL": triton.next_power_of_2(max(h.shape[1] - head, 1)), **_NORMED_BLEND},
+        )
+        grid, args, tile = ctx.launch
+        if h.shape[0]:
+            _normed_blend_fwd_kernel[grid](h, m, *logits, weight, out, *args, **tile)
+        # The inputs alone: the backward blends them again, so the blend is never held.
+        ctx.save_for_backward(h, m, *logits, weight)
+        ctx.shape = hidden.shape
+        return out.view(hidden.shape)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        h, m, forget, gain, weight = ctx.saved_tensors
+        grads = [torch.empty(h.shape, device=h.device, dtype=t.dtype) for t in (h, m, forget, gain)]
+        grid, args, tile = ctx.launch
+        if h.shape[0]:
+            _normed_blend_bwd_kernel[grid](
+                h, m, forget, gain, weight, grad_out.contiguous().view(h.shape), *grads, *args, **tile
+            )
+        return *(g.view(ctx.shape) for g in grads), None, None, None
+
+
 class _SigmoidGate(torch.autograd.Function):
     @staticmethod
     def forward(ctx, attn, gate_logits):
@@ -302,6 +441,17 @@ def gated_blend(hidden, message, forget_logits, gain_logits) -> torch.Tensor:
     if hidden.is_cuda:
         return _GatedBlend.apply(hidden, message, forget_logits, gain_logits)
     return gated_blend_eager(hidden, message, forget_logits, gain_logits)
+
+
+def normed_gated_blend(
+    hidden, message, forget_logits, gain_logits, weight: torch.Tensor, eps: float, dtype: torch.dtype
+) -> torch.Tensor:
+    """:func:`gated_blend` then the weighted RMSNorm its reader runs on it, ``blend * rsqrt(mean(blend²) + eps) *
+    weight`` in fp32 rounded once to ``dtype``, as one kernel per direction that holds no blend: the backward makes it
+    again from the inputs. CUDA only, and ``weight`` frozen: it computes no weight gradient and raises on one."""
+    if weight.requires_grad:
+        raise ValueError("normed_gated_blend computes no weight gradient; run the norm after gated_blend instead")
+    return _NormedGatedBlend.apply(hidden, message, forget_logits, gain_logits, weight, float(eps), dtype)
 
 
 def sigmoid_gate(attn: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:

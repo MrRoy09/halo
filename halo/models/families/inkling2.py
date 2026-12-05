@@ -21,7 +21,7 @@ from halo.kernels.block_attention_residual import block_attention_residual
 from halo.kernels.head_cross_entropy import head_cross_entropy
 from halo.kernels.l2_clip import l2_clip
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.kernels.message_gate import gated_blend, normed_pair, sigmoid_gate
+from halo.kernels.message_gate import gated_blend, normed_gated_blend, normed_pair, sigmoid_gate
 from halo.kernels.padded_head import padded_head_logits
 from halo.kernels.rms_norm import OUTPUT_DTYPE_ATTR
 from halo.kernels.short_convolution import dynamic_short_convolution, short_convolution
@@ -111,10 +111,14 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
     return linear(inputs.to(linear.weight.dtype))
 
 
-def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
+def _message_gate_forward(
+    self, hidden_states: torch.Tensor, message: torch.Tensor, norm: nn.Module | None = None
+) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - tanh(forget)) * hidden + tanh(gain) * message``, the projection input and the combine as
     fused kernels. Upstream runs the two gate projections on fp32 inputs against the weights it pins to fp32, which
-    the run dtype casts."""
+    the run dtype casts. With ``norm``, the weighted norm the decoder layer runs on the gate's output, it returns that
+    norm's output: where the norm is the toolkit's fp32 one with a frozen weight, writing at the dtype the layer set
+    on it, the combine and the norm are one kernel, which holds no combined states for the backward."""
     hidden_states, message = hidden_states.float(), message.float()
     gate_inputs, hidden_states, message = normed_pair(
         hidden_states, message, self.norm.eps, self.down_proj.weight.dtype
@@ -124,7 +128,19 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     gate_hidden_states = self.down_proj(gate_inputs)
     forget = _gate_projection(self.forget_gate_proj, gate_hidden_states)
     gain = _gate_projection(self.message_gate_proj, gate_hidden_states)
-    return gated_blend(hidden_states, message, forget, gain)
+    if norm is None:
+        return gated_blend(hidden_states, message, forget, gain)
+    dtype = getattr(norm, OUTPUT_DTYPE_ATTR, None)
+    fused = (
+        hidden_states.is_cuda
+        and dtype is not None
+        and getattr(norm, "native_rms_casting_mode", None) == "gemma"
+        and getattr(norm, "with_scale", True)
+        and not norm.weight.requires_grad
+    )
+    if not fused:
+        return norm(gated_blend(hidden_states, message, forget, gain))
+    return normed_gated_blend(hidden_states, message, forget, gain, norm.weight, norm.variance_epsilon, dtype)
 
 
 def _gated_output_projection_forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -198,12 +214,13 @@ def _full_attention(self, hidden_states, block_states, messages, **attention):
 def _sliding_loop_attention(self, hidden_states, block_states, messages, **attention):
     dtype = hidden_states.dtype
     hidden_states = self.attention_input(block_states, hidden_states)[0]
+    norm = self.input_layernorm
     if messages is None:
-        query = key = value = self.input_layernorm(hidden_states)
+        query = key = value = norm(hidden_states)
     else:
-        query = self.input_layernorm(self.q_message_gate(hidden_states, messages[0]))
-        key = self.input_layernorm(self.k_message_gate(hidden_states, messages[1]))
-        value = self.input_layernorm(self.v_message_gate(hidden_states, messages[2]))
+        query = self.q_message_gate(hidden_states, messages[0], norm=norm)
+        key = self.k_message_gate(hidden_states, messages[1], norm=norm)
+        value = self.v_message_gate(hidden_states, messages[2], norm=norm)
     return self.self_attn(
         hidden_states=query.to(dtype),
         key_hidden_states=key.to(dtype),
@@ -215,14 +232,18 @@ def _sliding_loop_attention(self, hidden_states, block_states, messages, **atten
 def _full_loop_attention(self, hidden_states, block_states, messages, **attention):
     dtype = hidden_states.dtype
     query, key, value = self.attention_input(block_states, hidden_states)
-    if messages is not None:
-        query = self.q_message_gate(query, messages[0])
-        key = self.k_message_gate(key, messages[1])
-        value = self.v_message_gate(value, messages[2])
+    if messages is None:
+        query = self.q_input_layernorm(query)
+        key = self.k_input_layernorm(key)
+        value = self.v_input_layernorm(value)
+    else:
+        query = self.q_message_gate(query, messages[0], norm=self.q_input_layernorm)
+        key = self.k_message_gate(key, messages[1], norm=self.k_input_layernorm)
+        value = self.v_message_gate(value, messages[2], norm=self.v_input_layernorm)
     return self.self_attn(
-        hidden_states=self.q_input_layernorm(query).to(dtype),
-        key_hidden_states=self.k_input_layernorm(key).to(dtype),
-        value_hidden_states=self.v_input_layernorm(value).to(dtype),
+        hidden_states=query.to(dtype),
+        key_hidden_states=key.to(dtype),
+        value_hidden_states=value.to(dtype),
         **attention,
     )[0]
 
@@ -283,10 +304,9 @@ def _decoder_layer_forward(upstream, attend):
             )
             if boundary:
                 block_states = torch.cat([block_states, hidden_states.unsqueeze(-2)], dim=-2)
-            states = self.mlp_input(block_states, residual)[0]
-            if gates is not None:
-                states = self.mlp_message_gate(states, gates[3])
-            states = self.mlp(self.post_attention_layernorm(states).to(dtype))
+            states, norm = self.mlp_input(block_states, residual)[0], self.post_attention_layernorm
+            states = norm(states) if gates is None else self.mlp_message_gate(states, gates[3], norm=norm)
+            states = self.mlp(states.to(dtype))
             return self.post_mlp_convolution(states, addend=residual, out_dtype=dtype, **convolved)
         finally:
             for convolution in convolutions:

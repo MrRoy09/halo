@@ -8,9 +8,11 @@ import torch
 from transformers.models.inkling2_loop.modeling_inkling2_loop import (
     Inkling2LoopGatedOutputProjection,
     Inkling2LoopMessageGate,
+    Inkling2LoopRMSNorm,
 )
 
 from halo.kernels.message_gate import normed_pair, normed_pair_eager
+from halo.kernels.rms_norm import OUTPUT_DTYPE_ATTR, narrowed_rms_norm
 from halo.models.families.inkling2 import _gated_output_projection_forward, _message_gate_forward
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
@@ -72,6 +74,42 @@ def test_the_message_gate_is_the_eager_one(weight_dtype, tol):
     message = torch.randn(3, 401, HIDDEN, device="cuda") * 5
     grad = torch.randn(3, 401, HIDDEN, device="cuda")
     _compare(gate, _message_gate_forward, _eager_message_gate, [hidden, message], grad, tol, f"gate {weight_dtype}")
+
+
+class _LayerNorm(Inkling2LoopRMSNorm):
+    """A decoder layer's weighted norm as the gate meets it: upstream's class as the toolkit runs it, fp32 and told
+    to write bf16."""
+
+    native_rms_casting_mode = "gemma"
+
+    def __init__(self, trained: bool):
+        super().__init__(HIDDEN, eps=EPS)
+        self.weight = torch.nn.Parameter(torch.randn(HIDDEN, device="cuda") * 0.5 + 1, requires_grad=trained)
+        setattr(self, OUTPUT_DTYPE_ATTR, torch.bfloat16)
+
+    def forward(self, hidden):
+        return narrowed_rms_norm(hidden, self.weight, self.variance_epsilon, torch.bfloat16)
+
+
+def test_the_gate_handed_its_norm_is_the_norm_of_the_gate(trained_norm):
+    """The combine and a frozen norm as one kernel against the norm of the gate's output, and a trained norm, which
+    the kernel does not cover, still taking its gradient."""
+    gate = _message_gate(torch.bfloat16)
+    norm = _LayerNorm(trained_norm)
+    if trained_norm:
+        gate.layer_norm = norm  # among the gate's parameters, so the comparison reads its weight's gradient
+    hidden = torch.randn(3, 401, HIDDEN, device="cuda")
+    messages = torch.randn(3, 401, 4, HIDDEN, device="cuda") * 5
+    grad = torch.randn(3, 401, HIDDEN, device="cuda").bfloat16()
+
+    def handed(gate, hidden, messages):
+        return _message_gate_forward(gate, hidden, messages.unbind(-2)[1], norm=norm)
+
+    def separate(gate, hidden, messages):
+        return norm(_message_gate_forward(gate, hidden, messages.unbind(-2)[1]))
+
+    _compare(gate, handed, separate, [hidden, messages], grad, 2e-2, f"normed gate trained={trained_norm}")
+    assert (norm.weight.grad is not None) == trained_norm
 
 
 def test_the_normed_pair_is_the_eager_one():
@@ -149,6 +187,12 @@ def run(ctx) -> dict:
             checks,
             f"message_gate_is_eager[{weight_dtype}]",
             lambda d=weight_dtype, t=tol: test_the_message_gate_is_the_eager_one(d, t),
+        )
+    for trained_norm in (False, True):
+        record_check(
+            checks,
+            f"gate_handed_its_norm[trained={trained_norm}]",
+            lambda t=trained_norm: test_the_gate_handed_its_norm_is_the_norm_of_the_gate(t),
         )
     record_check(checks, "normed_pair_is_eager", test_the_normed_pair_is_the_eager_one)
     for readers in ((True, True, True), (True, True, False), (False, True, True)):
