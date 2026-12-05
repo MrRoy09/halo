@@ -57,6 +57,7 @@ from halo.models.gradient_checkpointing_plan import (
     refusal_reasons,
     reject_unplannable_run,
     resolve_policy,
+    resolve_unchecked_layers,
 )
 from halo.models.moe.router_aux_gradient import install_router_aux_gradient
 from tests.common.gloo import run_gloo_ranks
@@ -310,6 +311,8 @@ def test_policy_switch_keeps_the_scoped_checkpoint_function_hf_re_enable_drops()
     assert apply_checkpointing_policy(model, 2) == LAYERS // 2 == checkpointed_layer_count(LAYERS, 2)
     layers = [m for m in model.modules() if isinstance(m, GradientCheckpointingLayer)]
     assert [layer.gradient_checkpointing for layer in layers] == [i % 2 == 0 for i in range(LAYERS)]
+    assert apply_checkpointing_policy(model, -2, (1, 2)) == LAYERS - 4
+    assert [layer.gradient_checkpointing for layer in layers] == [i in (0, 3, 4, 5) for i in range(LAYERS)]
     assert all(getattr(layer._gradient_checkpointing_func, "_ep_scoped", False) for layer in layers)
     # HF's own disable installs the bare torch checkpoint (the EP dispatch replay would be gone).
     model.gradient_checkpointing_disable()
@@ -391,6 +394,47 @@ def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_t
     assert plan_budget_bytes(_memory(non_torch_bytes=100), 1000, ep_group_size=1) == 750
     # 25% fragmentation at the measured step: the device holds reserved bytes, so the allocated budget shrinks.
     assert plan_budget_bytes(_memory(reserved_peak=125), 1000, ep_group_size=1) == 680
+
+
+# Three layers in the middle hold three passes each, as a looped layer does.
+_LOOPED_HELD = (10, 10, 10, 30, 30, 30, 10, 10)
+
+
+def test_layers_that_fit_past_the_rule_are_left_unchecked():
+    """The rule's next step is a looped layer that overruns a budget two single-pass layers before it fit."""
+    step = _memory(layer_held_bytes=_LOOPED_HELD)
+    assert resolve_policy(step, LAYERS, 140) == (-2, 120)
+    # Last layer first: 5, 4 and 3 would add 30 each, 2 and 1 add 10 each, and 0 would pass the budget.
+    assert resolve_unchecked_layers(step, LAYERS, -2, 140) == ((1, 2), 140)
+    assert resolve_unchecked_layers(step, LAYERS, -2, 129) == ((), 120)
+    assert predict_peak(step, LAYERS, -2, (1, 2)) == 140
+    # Every layer unchecked is the off policy, which loses the backward's recompute.
+    assert predict_peak(step, LAYERS, -2, tuple(range(6))) == predict_peak(step, LAYERS, CHECKPOINTING_OFF)
+
+
+def test_the_plan_records_its_unchecked_layers_and_a_floored_plan_adds_none(tmp_path):
+    """A relaunch after an unfinished plan must hold less than it did, so it keeps to the rule one step tighter."""
+    step, out = _memory(layer_held_bytes=_LOOPED_HELD), str(tmp_path)
+    tracker = _LiveBytes()
+
+    def launch() -> tuple[GradientCheckpointingPlan, list[bool]]:
+        callback = GradientCheckpointingPlanCallback(
+            _CLEAN,
+            total_device_bytes=165,  # a 140-byte budget
+            floor_index=restore_recompute_floor(out, FINGERPRINT, LAYERS),
+            reader=_reader(tracker),
+        )
+        with mock.patch.object(plan_callback, "step_memory_across_ranks", return_value=step):
+            _, flags = _drive(callback, "dense", tracker, out, steps=3, finish=False)
+        return callback.plan, flags
+
+    plan, flags = launch()
+    assert (plan.every_n_layers, plan.unchecked_layers) == (-2, (1, 2))
+    assert flags == [i in (0, 3, 4, 5) for i in range(LAYERS)]
+    assert plan_callback._read_gradient_checkpointing_plan(str(tmp_path / RUN_PLAN_FILE)) == plan
+    plan, flags = launch()
+    assert (plan.every_n_layers, plan.unchecked_layers) == (-1, ())
+    assert flags == [i < LAYERS - 1 for i in range(LAYERS)]
 
 
 _CLEAN = PlanContext(

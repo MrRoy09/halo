@@ -35,6 +35,7 @@ from halo.models.gradient_checkpointing_plan import (
     recompute_floor_index,
     reject_unplannable_run,
     resolve_policy,
+    resolve_unchecked_layers,
 )
 from halo.runtime.consensus import (
     DeferredRankFailure,
@@ -217,7 +218,7 @@ def _read_gradient_checkpointing_plan(path: str) -> GradientCheckpointingPlan | 
                 f"{path} has record version {raw.get('version')!r}, not {RUN_PLAN_VERSION}: it sets no floor here."
             )
         return None
-    return GradientCheckpointingPlan(**raw)
+    return GradientCheckpointingPlan(**{**raw, "unchecked_layers": tuple(raw["unchecked_layers"])})
 
 
 def restore_recompute_floor(output_dir: str, fingerprint: dict, num_layers: int) -> int:
@@ -347,19 +348,25 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
         world = step_memory_across_ranks(reading)
         budget = plan_budget_bytes(world, self.total_device_bytes, self.context.ep_group_size)
         every_n, predicted = resolve_policy(world, self.context.num_layers, budget, self.floor_index)
+        unchecked: tuple[int, ...] = ()
+        # A floored plan keeps its rule alone: layers added back would refill what the run before it overran.
+        if not self.floor_index:
+            unchecked, predicted = resolve_unchecked_layers(world, self.context.num_layers, every_n, budget)
         full_rows = self.context.full_rows_tokens
         # Unpacked rows: only a step of full rows bounds every later one, so a shorter one keeps full checkpointing.
         if full_rows is not None and (measured_tokens := rank_min([probe.tokens])[0]) < full_rows:
-            every_n, predicted = 1, world.peak
+            every_n, unchecked, predicted = 1, (), world.peak
             if is_global_main_process():
                 logger.warning(
                     f"The checkpointing plan's measured step held {measured_tokens} tokens in its largest micro-batch, "
                     f"short of the {full_rows} of a micro-batch padded to max_length a later step may hold: full "
                     "checkpointing kept."
                 )
-        self.plan = GradientCheckpointingPlan(every_n_layers=every_n, fingerprint=self.context.fingerprint)
+        self.plan = GradientCheckpointingPlan(
+            every_n_layers=every_n, fingerprint=self.context.fingerprint, unchecked_layers=unchecked
+        )
         agree_plan(self.plan)
-        apply_checkpointing_policy(model, every_n)
+        apply_checkpointing_policy(model, every_n, unchecked)
         save_gradient_checkpointing_plan(args.output_dir, self.plan)
         if is_global_main_process():
             gib = 2**30
@@ -369,7 +376,8 @@ class GradientCheckpointingPlanCallback(TrainerCallback):
                 else ""
             )
             logger.info(
-                f"Checkpointing plan at step {state.global_step}: {describe_policy(every_n)} (0 = off{floor}), "
+                f"Checkpointing plan at step {state.global_step}: {describe_policy(every_n, unchecked)} (0 = off"
+                f"{floor}), "
                 f"predicted peak {predicted / gib:.2f} GiB allocated against a {budget / gib:.2f} GiB budget (fully "
                 f"checkpointed: peak {world.peak / gib:.2f} GiB, reserved {world.reserved_peak / gib:.2f} GiB, one "
                 f"layer's activations {world.layer_recompute_bytes / gib:.3f} GiB)."

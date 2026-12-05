@@ -12,7 +12,7 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
-RUN_PLAN_VERSION = 1
+RUN_PLAN_VERSION = 2
 CHECKPOINTING_OFF = 0
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
 # step, so an EP group plans with more headroom than its measured step showed.
@@ -66,10 +66,12 @@ class PlanContext:
 @dataclass(frozen=True)
 class GradientCheckpointingPlan:
     """``every_n_layers`` is transformers' ``index % k == 0`` rule for ``k`` >= 1, off at 0, and below 0, ``-n``, every
-    layer but the last ``n``: the steps between every second layer and every layer."""
+    layer but the last ``n``: the steps between every second layer and every layer. ``unchecked_layers`` are the layers
+    under that rule the plan leaves unchecked too, the budget the rule's next step would overrun."""
 
     every_n_layers: int
     fingerprint: dict[str, Any]
+    unchecked_layers: tuple[int, ...] = ()
     finished: bool = False
     version: int = RUN_PLAN_VERSION
 
@@ -131,27 +133,34 @@ def is_checkpointed(index: int, num_layers: int, every_n_layers: int) -> bool:
     return index % every_n_layers == 0
 
 
-def describe_policy(every_n_layers: int) -> str:
-    if every_n_layers < 0:
-        return f"every layer but the last {-every_n_layers}"
-    return f"every_n_layers={every_n_layers}"
+def describe_policy(every_n_layers: int, unchecked_layers: tuple[int, ...] = ()) -> str:
+    rule = f"every layer but the last {-every_n_layers}" if every_n_layers < 0 else f"every_n_layers={every_n_layers}"
+    return f"{rule} and layers {list(unchecked_layers)}" if unchecked_layers else rule
 
 
 def checkpointed_layer_count(num_layers: int, every_n_layers: int) -> int:
     return sum(is_checkpointed(index, num_layers, every_n_layers) for index in range(num_layers))
 
 
-def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int) -> int:
-    """A layer that stops being checkpointed holds its ``layer_held_bytes`` more through the forward and the backward,
-    and with no layer checkpointed the backward loses its recompute; the optimizer phase, after the activations are
-    freed, is the same under every policy."""
+def _held_bytes(step: StepMemory, num_layers: int) -> tuple[int, ...]:
     held = step.layer_held_bytes or (step.layer_recompute_bytes - step.layer_input_bytes,) * num_layers
     if len(held) != num_layers:
         raise ValueError(f"The measured step holds {len(held)} layers' activations; the plan prices {num_layers}.")
-    checkpointed = checkpointed_layer_count(num_layers, every_n_layers)
-    extra = sum(nbytes for index, nbytes in enumerate(held) if not is_checkpointed(index, num_layers, every_n_layers))
+    return held
+
+
+def predict_peak(
+    step: StepMemory, num_layers: int, every_n_layers: int, unchecked_layers: tuple[int, ...] = ()
+) -> int:
+    """A layer that stops being checkpointed holds its ``layer_held_bytes`` more through the forward and the backward,
+    and with no layer checkpointed the backward loses its recompute; the optimizer phase, after the activations are
+    freed, is the same under every policy."""
+    unchecked = {index for index in range(num_layers) if not is_checkpointed(index, num_layers, every_n_layers)} | set(
+        unchecked_layers
+    )
+    extra = sum(nbytes for index, nbytes in enumerate(_held_bytes(step, num_layers)) if index in unchecked)
     head_phase = step.head_phase_peak + extra
-    backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed == 0 else 0)
+    backward = step.backward_peak + extra - (step.layer_recompute_bytes if len(unchecked) == num_layers else 0)
     return max(head_phase, backward, step.peak)
 
 
@@ -183,6 +192,22 @@ def resolve_policy(step: StepMemory, num_layers: int, budget_bytes: int, floor_i
         if predicted <= budget_bytes or k == 1:
             return k, predicted
     raise AssertionError("unreachable: full checkpointing is always a candidate")
+
+
+def resolve_unchecked_layers(
+    step: StepMemory, num_layers: int, every_n_layers: int, budget_bytes: int
+) -> tuple[tuple[int, ...], int]:
+    """The layers ``every_n_layers`` checkpoints that still fit unchecked, with the predicted peak: last layer first,
+    passing over one that does not fit, as a looped layer holds every pass where a single-pass layer before it fits."""
+    unchecked: tuple[int, ...] = ()
+    predicted = predict_peak(step, num_layers, every_n_layers)
+    for index in reversed(range(num_layers)):
+        if not is_checkpointed(index, num_layers, every_n_layers):
+            continue
+        with_layer = predict_peak(step, num_layers, every_n_layers, (index, *unchecked))
+        if with_layer <= budget_bytes:
+            unchecked, predicted = (index, *unchecked), with_layer
+    return unchecked, predicted
 
 
 def fingerprint_mismatches(saved: dict[str, Any], live: dict[str, Any]) -> list[str]:
@@ -217,7 +242,9 @@ def plan_layers(model: torch.nn.Module) -> list[GradientCheckpointingLayer]:
     return layers if all(isinstance(layer, GradientCheckpointingLayer) for layer in layers) else []
 
 
-def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> int:
+def apply_checkpointing_policy(
+    model: torch.nn.Module, every_n_layers: int, unchecked_layers: tuple[int, ...] = ()
+) -> int:
     """Only the flags move, as ``gradient_checkpointing_disable``/``enable`` would replace the installed scoped
     checkpoint function. Returns the count checkpointed."""
     layers = plan_layers(model)
@@ -226,5 +253,7 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
             f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
         )
     for index, layer in enumerate(layers):
-        layer.gradient_checkpointing = is_checkpointed(index, len(layers), every_n_layers)
+        layer.gradient_checkpointing = (
+            is_checkpointed(index, len(layers), every_n_layers) and index not in unchecked_layers
+        )
     return sum(layer.gradient_checkpointing for layer in layers)
