@@ -1,6 +1,6 @@
 """Inkling 2's L2 clip of each head vector, optionally after a learned per-head scale: ``s = x * scale`` and
-``s * min(1, threshold / (|s| + 1e-6))`` in fp32, cast back, as one Triton kernel per direction over rows of
-``head_dim``."""
+``s * min(1, threshold / (|s| + 1e-6))`` in fp32, cast back, then optionally a per-token factor, cast back again, as
+one Triton kernel per direction over rows of ``head_dim``."""
 
 from __future__ import annotations
 
@@ -16,10 +16,13 @@ _FWD_LAUNCH = (4096, 1, 4)
 _BWD_LAUNCH = (512, 16, 2)
 
 
-def l2_clip_eager(x: torch.Tensor, scale: torch.Tensor | None, threshold: float) -> torch.Tensor:
+def l2_clip_eager(
+    x: torch.Tensor, scale: torch.Tensor | None, threshold: float, tau: torch.Tensor | None = None
+) -> torch.Tensor:
     s = x.float() if scale is None else x.float() * scale.float()
     norm = torch.linalg.vector_norm(s, dim=-1, keepdim=True)
-    return (s * (threshold / (norm + _NORM_FLOOR.value)).clamp(max=1.0)).to(x.dtype)
+    out = (s * (threshold / (norm + _NORM_FLOOR.value)).clamp(max=1.0)).to(x.dtype)
+    return out if tau is None else (out.float() * tau[..., None, None]).to(x.dtype)
 
 
 @triton.jit
@@ -47,17 +50,25 @@ def _scaled_rows(
     return x, w, offsets, mask
 
 
+@triton.jit
+def _token_factor(tau_ptr, first, n_tokens, TOKENS: tl.constexpr):
+    tokens = first + tl.arange(0, TOKENS)
+    return tl.load(tau_ptr + tokens, mask=tokens < n_tokens, other=0.0)[:, None]
+
+
 # The token count changes every step; specialized, each class of it would compile its own binary.
 @triton.jit(do_not_specialize=["n_tokens"])
 def _fwd_kernel(
     x_ptr,
     scale_ptr,
+    tau_ptr,
     out_ptr,
     n_tokens,
     n_heads,
     head_dim,
     threshold,
     HAS_SCALE: tl.constexpr,
+    HAS_TAU: tl.constexpr,
     BLOCK: tl.constexpr,
     TOKENS: tl.constexpr,
 ):
@@ -65,13 +76,18 @@ def _fwd_kernel(
     x, w, offsets, mask = _scaled_rows(x_ptr, scale_ptr, first, n_tokens, n_heads, head_dim, HAS_SCALE, BLOCK, TOKENS)
     s = x * w
     factor = tl.minimum(threshold / (tl.sqrt(tl.sum(s * s, axis=1)) + _NORM_FLOOR), 1.0)
-    tl.store(out_ptr + offsets, s * factor[:, None], mask=mask)
+    out = s * factor[:, None]
+    if HAS_TAU:
+        # The clip rounds to the output dtype before the factor multiplies it, as the two modules it stands for do.
+        out = out.to(out_ptr.dtype.element_ty).to(tl.float32) * _token_factor(tau_ptr, first, n_tokens, TOKENS)
+    tl.store(out_ptr + offsets, out, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_tokens"])
 def _bwd_kernel(
     x_ptr,
     scale_ptr,
+    tau_ptr,
     dout_ptr,
     dx_ptr,
     dscale_ptr,
@@ -80,6 +96,7 @@ def _bwd_kernel(
     head_dim,
     threshold,
     HAS_SCALE: tl.constexpr,
+    HAS_TAU: tl.constexpr,
     SCALE_GRAD: tl.constexpr,
     BLOCK: tl.constexpr,
     TOKENS: tl.constexpr,
@@ -92,6 +109,8 @@ def _bwd_kernel(
             x_ptr, scale_ptr, first, n_tokens, n_heads, head_dim, HAS_SCALE, BLOCK, TOKENS
         )
         dout = tl.load(dout_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
+        if HAS_TAU:
+            dout = (dout * _token_factor(tau_ptr, first, n_tokens, TOKENS)).to(dx_ptr.dtype.element_ty).to(tl.float32)
         s = x * w
         norm = tl.sqrt(tl.sum(s * s, axis=1))
         ratio = threshold / (norm + _NORM_FLOOR)
@@ -118,7 +137,7 @@ def _launch_args(n_tokens: int, n_heads: int, head_dim: int, launch: tuple[int, 
 
 class _L2Clip(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, scale, threshold):
+    def forward(ctx, x, scale, threshold, tau):
         head_dim = x.shape[-1]
         n_heads = 1 if scale is None else scale.shape[0]
         flat = x.contiguous().view(-1, n_heads, head_dim)
@@ -126,15 +145,25 @@ class _L2Clip(torch.autograd.Function):
         grid, tile = _launch_args(flat.shape[0], n_heads, head_dim, _FWD_LAUNCH)
         if flat.numel():
             _fwd_kernel[grid](
-                flat, scale, out, flat.shape[0], n_heads, head_dim, threshold, HAS_SCALE=scale is not None, **tile
+                flat,
+                scale,
+                tau,
+                out,
+                flat.shape[0],
+                n_heads,
+                head_dim,
+                threshold,
+                HAS_SCALE=scale is not None,
+                HAS_TAU=tau is not None,
+                **tile,
             )
-        ctx.save_for_backward(flat, scale)
+        ctx.save_for_backward(flat, scale, tau)
         ctx.threshold, ctx.shape = threshold, x.shape
         return out.view(x.shape)
 
     @staticmethod
     def backward(ctx, grad_out):
-        flat, scale = ctx.saved_tensors
+        flat, scale, tau = ctx.saved_tensors
         n_tokens, n_heads, head_dim = flat.shape
         scale_grad = scale is not None and ctx.needs_input_grad[1]
         dx = torch.empty_like(flat)
@@ -145,6 +174,7 @@ class _L2Clip(torch.autograd.Function):
             _bwd_kernel[grid](
                 flat,
                 scale,
+                tau,
                 grad_out.contiguous().view(flat.shape),
                 dx,
                 dscale,
@@ -153,16 +183,24 @@ class _L2Clip(torch.autograd.Function):
                 head_dim,
                 ctx.threshold,
                 HAS_SCALE=scale is not None,
+                HAS_TAU=tau is not None,
                 SCALE_GRAD=scale_grad,
                 TILES=_BWD_LAUNCH[1],
                 **tile,
             )
-        return dx.view(ctx.shape), dscale.sum(0).to(scale.dtype) if scale_grad else None, None
+        return dx.view(ctx.shape), dscale.sum(0).to(scale.dtype) if scale_grad else None, None, None
 
 
-def l2_clip(x: torch.Tensor, scale: torch.Tensor | None, threshold: float) -> torch.Tensor:
+def l2_clip(
+    x: torch.Tensor, scale: torch.Tensor | None, threshold: float, tau: torch.Tensor | None = None
+) -> torch.Tensor:
     """``x``'s head vectors (``[..., heads, head_dim]`` when ``scale`` is ``[heads, head_dim]``) clipped to L2 norm
-    ``threshold`` after the scale; the fused kernel on CUDA, :func:`l2_clip_eager` elsewhere."""
-    if x.is_cuda:
-        return _L2Clip.apply(x, scale, float(threshold))
-    return l2_clip_eager(x, scale, threshold)
+    ``threshold`` after the scale, then times ``tau``, a factor per token (broadcast over ``x``'s leading dimensions)
+    that takes no gradient; the fused kernel on CUDA, :func:`l2_clip_eager` elsewhere."""
+    if not x.is_cuda:
+        return l2_clip_eager(x, scale, threshold, tau)
+    if tau is not None:
+        if scale is None:
+            raise ValueError("l2_clip takes a per-token factor only with a per-head scale, which names the heads")
+        tau = tau.detach().float().expand(x.shape[:-2]).reshape(-1).contiguous()
+    return _L2Clip.apply(x, scale, float(threshold), tau)

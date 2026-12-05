@@ -1,18 +1,25 @@
 #!/usr/bin/env python
 """The fused head-vector L2 clip matches its eager reference, forward and the gradients of the input and the learned
 scale, over rows on both sides of the threshold, at the q/k head width and the relative states' 16, with a token count
-off the kernel's run of tokens; the family patch installs it on Inkling 2's and Mini's clips."""
+off the kernel's run of tokens; the family patch installs it on Inkling 2's and Mini's clips, and its log-scaled clip
+is upstream's module."""
 
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.kernels.l2_clip import l2_clip, l2_clip_eager
-from halo.models.families.inkling2 import _l2_clip_forward, _scaled_l2_clip_forward, apply_inkling2_patches
+from halo.models.families.inkling2 import (
+    _l2_clip_forward,
+    _log_scaled_l2_clip_forward,
+    _scaled_l2_clip_forward,
+    apply_inkling2_patches,
+)
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
 
 HEADS, THRESHOLD = 6, 8.0
+UPSTREAM_LOG_SCALED = inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip.forward
 # The q/k head width, and the relative-position states' width, ``d_rel``.
 HEAD_DIMS = (128, 16)
 DTYPE_TOLS = ((torch.float32, 1e-4), (torch.bfloat16, 2e-2))
@@ -47,11 +54,40 @@ def test_the_kernel_is_the_eager_clip(with_scale, dtype, tol, head_dim):
         assert rel < tol, f"scale={with_scale} {dtype} {name} rel {rel:.2e}"
 
 
+def test_the_log_scaled_clip_is_upstreams(dtype, tol, head_dim):
+    """Positions on both sides of the log scale's floor: the fused forward against the module's own, which runs the
+    clip, the casts and the scale as separate kernels."""
+    config = inkling2_loop_modeling.Inkling2LoopTextConfig(log_scaling_n_floor=256)
+    module = inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip(config, HEADS, head_dim, THRESHOLD).cuda()
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    with torch.no_grad():
+        module.scale.copy_(torch.rand(HEADS, head_dim, generator=generator, device="cuda") + 0.5)
+    x = torch.randn(2, 517, HEADS, head_dim, generator=generator, device="cuda")
+    x = (x * torch.rand(2, 517, HEADS, 1, generator=generator, device="cuda") * 2 * (128 / head_dim) ** 0.5).to(dtype)
+    grad = torch.randn(x.shape, generator=generator, device="cuda").to(dtype)
+    positions = torch.arange(517, device="cuda")[None]  # one row of positions for both rows of the batch
+    assert positions.max() + 1 > 2 * config.log_scaling_n_floor, "no position is past the log scale's floor"
+
+    def run(forward):
+        module.zero_grad()
+        inputs = x.clone().requires_grad_(True)
+        out = forward(module, inputs, positions)
+        out.backward(grad)
+        return out.detach(), inputs.grad, module.scale.grad.clone()
+
+    fused, upstream = run(_log_scaled_l2_clip_forward), run(UPSTREAM_LOG_SCALED)
+    for name, f, u in zip(("out", "dx", "dscale"), fused, upstream, strict=True):
+        assert f.dtype == u.dtype, f"{name}: {f.dtype} vs {u.dtype}"
+        rel = max_abs_rel_err(f.float(), u.float())
+        assert rel < tol, f"{dtype} dim={head_dim} {name} rel {rel:.2e}"
+
+
 def test_the_patch_installs_the_kernel():
     apply_inkling2_patches()
     for modeling, prefix in ((inkling2_modeling, "Inkling2"), (inkling2_loop_modeling, "Inkling2Loop")):
         assert getattr(modeling, f"{prefix}L2Clip").forward is _l2_clip_forward, prefix
         assert getattr(modeling, f"{prefix}ScaledL2Clip").forward is _scaled_l2_clip_forward, prefix
+        assert getattr(modeling, f"{prefix}LogScaledL2Clip").forward is _log_scaled_l2_clip_forward, prefix
 
 
 @gpu_test_main(exact_world_size=1, prefix="l2_clip", partial_state=False)
@@ -65,6 +101,14 @@ def run(ctx) -> dict:
                     f"kernel_is_eager[dim={head_dim}-scale={with_scale}-{dtype}]",
                     lambda s=with_scale, d=dtype, t=tol, h=head_dim: test_the_kernel_is_the_eager_clip(s, d, t, h),
                 )
+    assert UPSTREAM_LOG_SCALED.__module__.startswith("transformers"), "the module's forward is already patched"
+    for head_dim in HEAD_DIMS:
+        for dtype, tol in DTYPE_TOLS:
+            record_check(
+                checks,
+                f"log_scaled_is_upstream[dim={head_dim}-{dtype}]",
+                lambda d=dtype, t=tol, h=head_dim: test_the_log_scaled_clip_is_upstreams(d, t, h),
+            )
     record_check(checks, "patch_installs_the_kernel", test_the_patch_installs_the_kernel)
     return {"checks": checks}
 

@@ -94,6 +94,16 @@ def _scaled_l2_clip_forward(
     return l2_clip(hidden_states, self.scale, self.threshold)
 
 
+def _log_scaled_l2_clip_forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+    """Upstream's scaled clip then its log scale, ``tau = 1 + alpha * log(max((position + 1) / n_floor, 1))``, each
+    rounded to the input dtype as its module rounds it, in the clip's one kernel."""
+    log_scale = self.log_scale
+    tau = 1.0 + log_scale.log_scaling_alpha * torch.log(
+        ((position_ids + 1).float() / log_scale.log_scaling_n_floor).clamp(min=1.0)
+    )
+    return l2_clip(hidden_states, self.scale, self.l2_clip.threshold, tau)
+
+
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
     """``linear`` through its own call, which FSDP2's unshard hooks and a PEFT adapter wrap, on input at its weight's
     dtype: fp32 where the run keeps the pin (fp32 masters), the run dtype where it casts it, which upstream's fp32
@@ -634,6 +644,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     verify_upstream_parameters(
         cls("ScaledL2Clip").forward, ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
     )
+    verify_upstream_parameters(
+        cls("LogScaledL2Clip").forward, ("self", "hidden_states", "position_ids"), "_log_scaled_l2_clip_forward"
+    )
     for name, parameters in _CAUSAL_LM_PARAMETERS.items():
         verify_upstream_parameters(inspect.unwrap(cls(name).forward), parameters, "_causal_lm_forward")
     patch_layer_forward(router, _router_forward)
@@ -641,6 +654,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(cls("Softcap"), _softcap_forward)
     patch_layer_forward(cls("GatedOutputProjection"), _gated_output_projection_forward)
     patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward)
+    patch_layer_forward(cls("LogScaledL2Clip"), _log_scaled_l2_clip_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
     patch_layer_forward(
