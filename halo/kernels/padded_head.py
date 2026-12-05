@@ -16,11 +16,15 @@ class _PaddedHeadLogits(torch.autograd.Function):
         ctx.save_for_backward(hidden, weight)
         narrow = F.linear(hidden, F.pad(weight, (0, 0, 0, -vocab % 8)))[..., :vocab]
         ctx.mark_non_differentiable(narrow)
+        # Unset, the backward is handed a zero gradient the size of the bf16 logits for ``narrow``.
+        ctx.set_materialize_grads(False)
         # The cast copies the first vocab columns out of the padded GEMM's output.
         return narrow.float(), narrow
 
     @staticmethod
     def backward(ctx, grad_logits, _):
+        if grad_logits is None:
+            return None, None
         hidden, weight = ctx.saved_tensors
         vocab = weight.shape[0]
         width = vocab + -vocab % 8
