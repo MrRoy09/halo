@@ -515,7 +515,7 @@ def test_the_applier_offers_only_the_roles_the_spec_fills(subtests):
                 continue
             assert ("rms_norm" in parameters) == bool(spec.rms_norm or spec.gated_rms_norm or spec.unweighted_rms_norm)
             assert ("swiglu" in parameters) == bool(spec.glu_mlp or spec.softcapped_glu)
-            assert ("fused_linear_cross_entropy" in parameters) == bool(spec.causal_lm)
+            assert ("fused_linear_cross_entropy" in parameters) == bool(spec.causal_lm or spec.own_fused_loss)
 
 
 def test_the_fused_head_forwards_the_router_flag_where_the_head_adds_no_aux_loss():

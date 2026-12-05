@@ -2,11 +2,12 @@
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document, and as fused kernels the block and message attention residuals, the
 head-vector L2 clips, the message gates, the attention output gate, the static and dynamic short convolutions and the
-softcaps; the LM head runs padded to an aligned vocabulary."""
+softcaps; the LM head runs padded to an aligned vocabulary, and scores chunk by chunk where the logits are skipped."""
 
 from __future__ import annotations
 
 import functools
+import inspect
 import math
 
 import torch
@@ -14,9 +15,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 
 from halo.kernels.block_attention_residual import block_attention_residual
+from halo.kernels.head_cross_entropy import head_cross_entropy
 from halo.kernels.l2_clip import l2_clip
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.message_gate import gated_blend, normed_pair, sigmoid_gate
 from halo.kernels.padded_head import padded_head_logits
 from halo.kernels.rms_norm import OUTPUT_DTYPE_ATTR
@@ -411,6 +415,79 @@ def _padded_head_init(upstream):
     return __init__
 
 
+_LM_PARAMETERS = ("attention_mask", "position_ids", "cache", "inputs_embeds", "labels", "use_cache", "logits_to_keep")
+_CAUSAL_LM_PARAMETERS = {
+    "ForCausalLM": ("self", "input_ids", *_LM_PARAMETERS, "kwargs"),
+    "ForConditionalGeneration": (
+        "self", "input_ids", "pixel_values", "image_grid_thw", *_LM_PARAMETERS, "mm_encoder_outputs", "kwargs"
+    ),
+}  # fmt: skip
+
+
+def _causal_lm_forward(upstream):
+    """The upstream forward, which also takes the fused-loss inputs a trainer sends under ``use_liger_kernel``. A call
+    told to skip the logits (``skip_logits``, with labels), over a 16-bit padded head on CUDA, scores its hidden states
+    through the chunked head loss: it returns the loss upstream's would and the token accuracy, and no logits."""
+
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        *args,
+        labels=None,
+        logits_to_keep=0,
+        skip_logits=None,
+        return_token_accuracy=None,
+        use_token_scaling=None,
+        **kwargs,
+    ):
+        head = self.lm_head
+        if (
+            not skip_logits
+            or labels is None
+            or args
+            or not isinstance(logits_to_keep, int)
+            or logits_to_keep != 0
+            or type(head) is not _PaddedHead
+            or not head.weight.is_cuda
+            or head.weight.dtype not in (torch.bfloat16, torch.float16)
+        ):
+            return upstream(self, *args, labels=labels, logits_to_keep=logits_to_keep, **kwargs)
+        if use_token_scaling:
+            raise ValueError(
+                f"{type(self).__name__}'s chunked head loss does not scale tokens by their probability (loss_type "
+                f"'dft'). Set fused_linear_cross_entropy: false in liger_kernel_config."
+            )
+        outputs = self.model(**kwargs)
+        hidden_states = outputs.last_hidden_state
+        targets = kwargs.get("shift_labels")
+        if targets is None:
+            targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:]
+        targets = targets.reshape(-1).to(hidden_states.device)
+        loss, predicted = head_cross_entropy(
+            hidden_states.reshape(-1, hidden_states.shape[-1]), head.weight, targets, self.logit_softcap.softcap
+        )
+        supervised = targets != LABEL_IGNORE_INDEX
+        tokens = supervised.sum()
+        # transformers' causal-LM loss: the sum over a batch whose size the trainer counted, else the mean.
+        num_items_in_batch = kwargs.get("num_items_in_batch")
+        return LigerMoeCausalLMOutputWithPast(
+            loss=loss / (tokens if num_items_in_batch is None else num_items_in_batch),
+            token_accuracy=((predicted == targets) & supervised).sum() / tokens,
+            cache=outputs.cache,
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            router_logits=outputs.router_logits,
+        )
+
+    # Read by a trainer that sends ``skip_logits`` only to a forward that declares it. Off the unwrapped function, which
+    # a second application of the patches finds under this wrapper.
+    signature = inspect.signature(inspect.unwrap(upstream))
+    parameters = list(signature.parameters.values())
+    skip_logits = inspect.Parameter("skip_logits", inspect.Parameter.KEYWORD_ONLY, default=None)
+    forward.__signature__ = signature.replace(parameters=[*parameters[:-1], skip_logits, parameters[-1]])
+    return forward
+
+
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
     """One modeling module's copies of the Inkling 2 classes, ``prefix`` naming them (``Inkling2``, ``Inkling2Loop``)."""
 
@@ -454,6 +531,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     verify_upstream_parameters(
         cls("ScaledL2Clip").forward, ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
     )
+    for name, parameters in _CAUSAL_LM_PARAMETERS.items():
+        verify_upstream_parameters(inspect.unwrap(cls(name).forward), parameters, "_causal_lm_forward")
     patch_layer_forward(router, _router_forward)
     patch_layer_forward(cls("L2Clip"), _l2_clip_forward)
     patch_layer_forward(cls("Softcap"), _softcap_forward)
@@ -477,9 +556,10 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
-    for name in ("ForCausalLM", "ForConditionalGeneration"):
+    for name in _CAUSAL_LM_PARAMETERS:
         causal_lm = cls(name)
         causal_lm.__init__ = _padded_head_init(causal_lm.__init__)
+        patch_layer_forward(causal_lm, _causal_lm_forward(causal_lm.forward))
 
 
 def _capturable(model: nn.Module, embeds: torch.Tensor) -> bool:

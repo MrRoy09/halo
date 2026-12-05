@@ -9,12 +9,17 @@ import torch.nn.functional as F
 BF16_LOGITS_ATTR = "_halo_bf16_logits"
 
 
+def pad_vocabulary(weight: torch.Tensor) -> torch.Tensor:
+    """``weight`` ``[vocab, hidden]`` with zero rows up to a vocabulary that is a multiple of 8."""
+    return F.pad(weight, (0, 0, 0, -weight.shape[0] % 8))
+
+
 class _PaddedHeadLogits(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, weight):
         vocab = weight.shape[0]
         ctx.save_for_backward(hidden, weight)
-        narrow = F.linear(hidden, F.pad(weight, (0, 0, 0, -vocab % 8)))[..., :vocab]
+        narrow = F.linear(hidden, pad_vocabulary(weight))[..., :vocab]
         ctx.mark_non_differentiable(narrow)
         # Unset, the backward is handed a zero gradient the size of the bf16 logits for ``narrow``.
         ctx.set_materialize_grads(False)
@@ -34,7 +39,7 @@ class _PaddedHeadLogits(torch.autograd.Function):
         grad[..., vocab:].zero_()
         grad_hidden = grad_weight = None
         if ctx.needs_input_grad[0]:
-            grad_hidden = (grad @ F.pad(weight, (0, 0, 0, width - vocab))).to(hidden.dtype)
+            grad_hidden = (grad @ pad_vocabulary(weight)).to(hidden.dtype)
         if ctx.needs_input_grad[1]:
             grad_weight = (grad.reshape(-1, width).T @ hidden.reshape(-1, hidden.shape[-1]).to(weight.dtype))[:vocab]
         return grad_hidden, grad_weight

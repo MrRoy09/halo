@@ -570,6 +570,7 @@ MANIFEST: dict[str, TestSpec] = {
         ),
         timeout=900,
     ),
+    "kernels/test_head_cross_entropy.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_padded_head.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_relative_attention.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     # 900s: FA4 JIT-compiles the forward and backward of a sliding and a full layer.

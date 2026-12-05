@@ -56,6 +56,9 @@ class LigerFamilySpec:
     # Whether Liger's generic rotary computes this family's `apply_rotary_pos_emb`. False for every
     # partial, interleaved, mrope, YARN or per-layer-type rotary.
     rope: bool = False
+    # The family's own patched forward scores a `skip_logits` call without the logits (Inkling 2's chunked head loss),
+    # so the fused-loss flag is offered with no `causal_lm` class for the generic fused forward to replace.
+    own_fused_loss: bool = False
     # True mirrors Liger's own loss default (FLCE on, CE off), for a vocab whose logits plane binds memory.
     flce_default: bool = False
     # The class names that identify a `trust_remote_code` modeling module once transformers loads it,
@@ -90,6 +93,11 @@ class LigerFamilySpec:
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} patches {unidentified} on the remote module "
                 f"without listing them in remote_classes."
+            )
+        if self.own_fused_loss and self.causal_lm:
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} declares its own fused loss and names {self.causal_lm} for "
+                f"the generic fused forward, which would replace it."
             )
         if self.router_aux_loss_in_head and not self.causal_lm:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares an in-head aux loss but no causal_lm")
@@ -319,6 +327,8 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         softcapped_glu=("Inkling2SoftcappedSwiGLU",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        own_fused_loss=True,
+        flce_default=True,
     ),
     # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm.
     LigerFamilySpec(
@@ -329,6 +339,8 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         softcapped_glu=("Inkling2LoopSoftcappedSwiGLU",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        own_fused_loss=True,
+        flce_default=True,
     ),
     # LFM-2, dense and MoE. The only families on the roster whose rotary is Liger's (full head_dim,
     # `rotate_half` over concatenated halves). Their MLPs project through `w1`/`w3`/`w2` with a
