@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """The fused attention residual matches its eager reference, forward and the gradients of the block states, the partial
 block and the queries, over block counts from none to past the kernel's smallest padded stack, every query count the
-family uses, and the mixed dtypes the decoder hands it."""
+family uses, and the mixed dtypes the decoder hands it; a slice of a longer stack is read in place."""
 
 import torch
 
@@ -43,6 +43,34 @@ def test_the_kernel_is_the_eager_residual(n_blocks, n_queries, dtypes):
         assert rel < tol, f"n={n_blocks} Q={n_queries} {dtypes} {name} rel {rel:.2e}"
 
 
+def test_a_slice_of_the_stack_is_read_in_place():
+    """A message attends over the previous pass's blocks, the tail of the stack: the kernel reads them at the stack's
+    strides, and the gradient lands on those blocks of the stack alone."""
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    stack = torch.randn(2, 333, 5, HIDDEN, generator=generator, device="cuda").bfloat16()
+    partial = torch.randn(2, 333, HIDDEN, generator=generator, device="cuda") * 4
+    queries = torch.randn(4, HIDDEN, generator=generator, device="cuda") * 0.5
+    grad = torch.randn(2, 333, 4, HIDDEN, generator=generator, device="cuda")
+
+    def run(fn):
+        whole, part = stack.clone().requires_grad_(True), partial.clone().requires_grad_(True)
+        torch.cuda.reset_peak_memory_stats()
+        before = torch.cuda.memory_allocated()
+        out = fn(whole[..., 3:, :], part, queries, EPS)
+        rise = torch.cuda.max_memory_allocated() - before
+        out.backward(grad)
+        return (out.detach(), whole.grad, part.grad), rise
+
+    (fused, rise), (eager, _) = run(block_attention_residual), run(block_attention_residual_eager)
+    for name, f, e in zip(("out", "d_stack", "d_partial"), fused, eager, strict=True):
+        rel = max_abs_rel_err(f.float(), e.float())
+        assert rel < 2e-2, f"sliced {name} rel {rel:.2e}"
+    assert fused[1][..., :3, :].abs().max() == 0, "a block outside the slice took a gradient"
+    # The output, and the weights and norms kept for the backward (8 padded rows of 4 queries and a norm each).
+    held = fused[0].numel() * 4 + 2 * 333 * 8 * (4 + 1) * 4
+    assert rise < held + stack[..., 3:, :].numel(), f"the forward's peak rose {rise} bytes: it copied the slice"
+
+
 @gpu_test_main(exact_world_size=1, prefix="block_attention_residual", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -54,6 +82,7 @@ def run(ctx) -> dict:
                     f"kernel_is_eager[n{n_blocks}-q{n_queries}-{dtypes[0]}-{dtypes[1]}]",
                     lambda n=n_blocks, q=n_queries, d=dtypes: test_the_kernel_is_the_eager_residual(n, q, d),
                 )
+    record_check(checks, "slice_read_in_place", test_a_slice_of_the_stack_is_read_in_place)
     return {"checks": checks}
 
 

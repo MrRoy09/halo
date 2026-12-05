@@ -157,10 +157,11 @@ def _bwd_kernel(
             x = _load_row(block_ptr, partial_ptr, t, j, n_blocks, stride_bt, stride_bj, stride_pt, h0 + cols, h_in)
             dy = tl.sum(w_j[:, None] * g + (ds_j * scale)[:, None] * q, axis=0)
             dx = r * (dy - r * x * c / hidden)
+            # The gradients are dense whatever the strides of the states read above.
             if j < n_blocks:
-                tl.store(dblock_ptr + t * stride_bt + j * stride_bj + h0 + cols, dx, mask=h_in)
+                tl.store(dblock_ptr + (t * n_blocks + j) * hidden + h0 + cols, dx, mask=h_in)
             else:
-                tl.store(dpartial_ptr + t * stride_pt + h0 + cols, dx, mask=h_in)
+                tl.store(dpartial_ptr + t * hidden + h0 + cols, dx, mask=h_in)
 
 
 def _launch_shape(n_blocks: int, n_queries: int) -> dict:
@@ -172,12 +173,18 @@ def _launch_shape(n_blocks: int, n_queries: int) -> dict:
     }
 
 
+def _unit_columns(t: torch.Tensor) -> torch.Tensor:
+    """``t`` itself where its last dimension is unit-strided, as the kernels read it by its leading strides: a slice of
+    the block states, the previous pass's that a message attends over, is read in place."""
+    return t if t.stride(-1) == 1 else t.contiguous()
+
+
 class _BlockAttentionResidual(torch.autograd.Function):
     @staticmethod
     def forward(ctx, block_states, partial, queries, eps):
         lead, hidden, n_blocks = partial.shape[:-1], partial.shape[-1], block_states.shape[-2]
-        part = partial.reshape(-1, hidden).contiguous()
-        blocks = block_states.reshape(part.shape[0], n_blocks, hidden).contiguous()
+        part = _unit_columns(partial.reshape(-1, hidden))
+        blocks = _unit_columns(block_states.reshape(part.shape[0], n_blocks, hidden))
         query = queries.reshape(-1, hidden).contiguous()
         n_tokens, shape = part.shape[0], _launch_shape(n_blocks, query.shape[0])
         out = torch.empty(n_tokens, shape["Q"], hidden, device=part.device, dtype=torch.float32)
@@ -211,7 +218,7 @@ class _BlockAttentionResidual(torch.autograd.Function):
         blocks, part, query, weights, rstd = ctx.saved_tensors
         block_shape, partial_shape, query_shape, query_dtype, shape = ctx.meta
         n_tokens, n_blocks, hidden = blocks.shape
-        dblocks, dpart = torch.empty_like(blocks), torch.empty_like(part)
+        dblocks, dpart = (torch.empty(t.shape, device=t.device, dtype=t.dtype) for t in (blocks, part))
         dscore = torch.empty_like(weights)
         if n_tokens:
             _bwd_kernel[(n_tokens,)](

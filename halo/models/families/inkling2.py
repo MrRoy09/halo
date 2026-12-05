@@ -116,7 +116,9 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     fused kernels. Upstream runs the two gate projections on fp32 inputs against the weights it pins to fp32, which
     the run dtype casts."""
     hidden_states, message = hidden_states.float(), message.float()
-    gate_inputs = normed_pair(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
+    gate_inputs, hidden_states, message = normed_pair(
+        hidden_states, message, self.norm.eps, self.down_proj.weight.dtype
+    )
     # The down projection's output at its own dtype: upstream's round trip through fp32 to the gate weights' dtype
     # changes no value.
     gate_hidden_states = self.down_proj(gate_inputs)

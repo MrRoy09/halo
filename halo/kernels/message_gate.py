@@ -56,6 +56,8 @@ def _normed_pair_bwd_kernel(
     hidden_ptr,
     message_ptr,
     dout_ptr,
+    carried_h_ptr,
+    carried_m_ptr,
     dhidden_ptr,
     dmessage_ptr,
     n_rows,
@@ -63,6 +65,7 @@ def _normed_pair_bwd_kernel(
     stride_h,
     stride_m,
     eps,
+    CARRIES: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -75,7 +78,11 @@ def _normed_pair_bwd_kernel(
         dy = tl.load(dout_ptr + row * 2 * width + half * width + cols, mask=mask, other=0.0).to(tl.float32)
         r = tl.rsqrt(tl.sum(x * x) / width + eps)
         y = x * r
-        tl.store(dst + row * width + cols, r * (dy - y * tl.sum(dy * y) / width), mask=mask)
+        dx = r * (dy - y * tl.sum(dy * y) / width)
+        if CARRIES:
+            carried = carried_h_ptr if half == 0 else carried_m_ptr
+            dx += tl.load(carried + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(dst + row * width + cols, dx, mask=mask)
 
 
 @triton.jit
@@ -184,17 +191,25 @@ class _NormedPair(torch.autograd.Function):
             )
         ctx.save_for_backward(h, m)
         ctx.eps, ctx.shapes = eps, (hidden.shape, message.shape)
-        return out.view(*hidden.shape[:-1], 2 * width)
+        # Unset, a backward reaching only the pair would be handed zeros for the two inputs it returns.
+        ctx.set_materialize_grads(False)
+        return out.view(*hidden.shape[:-1], 2 * width), hidden, message
 
     @staticmethod
-    def backward(ctx, grad_out):
+    def backward(ctx, grad_out, grad_hidden, grad_message):
+        if grad_out is None:
+            return grad_hidden, grad_message, None, None
         h, m = ctx.saved_tensors
+        carried = [grad_hidden, grad_message]
+        # Both or neither, as the gate's blend sends them; one alone is added below.
+        carries = all(g is not None for g in carried)
         dh, dm = (torch.empty(t.shape, device=t.device, dtype=t.dtype) for t in (h, m))
         if h.shape[0]:
             _normed_pair_bwd_kernel[(h.shape[0],)](
                 h,
                 m,
                 grad_out.contiguous(),
+                *((g.contiguous().view(dh.shape) for g in carried) if carries else (None, None)),
                 dh,
                 dm,
                 h.shape[0],
@@ -202,9 +217,13 @@ class _NormedPair(torch.autograd.Function):
                 h.stride(0),
                 m.stride(0),
                 ctx.eps,
+                CARRIES=carries,
                 BLOCK=triton.next_power_of_2(h.shape[1]),
             )
-        return dh.view(ctx.shapes[0]), dm.view(ctx.shapes[1]), None, None
+        grads = [dh.view(ctx.shapes[0]), dm.view(ctx.shapes[1])]
+        if not carries:
+            grads = [d if g is None else d + g for d, g in zip(grads, carried, strict=True)]
+        return *grads, None, None
 
 
 def _launch_blend(kernel, h: torch.Tensor, m: torch.Tensor, *buffers: torch.Tensor) -> None:
@@ -267,11 +286,15 @@ class _SigmoidGate(torch.autograd.Function):
         return dattn, dgate
 
 
-def normed_pair(hidden: torch.Tensor, message: torch.Tensor, eps: float, dtype: torch.dtype) -> torch.Tensor:
-    """``cat([norm(hidden), norm(message)], -1)`` at ``dtype``, each half weightless-RMS-normed in fp32."""
+def normed_pair(
+    hidden: torch.Tensor, message: torch.Tensor, eps: float, dtype: torch.dtype
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``cat([norm(hidden), norm(message)], -1)`` at ``dtype``, each half weightless-RMS-normed in fp32, then ``hidden``
+    and ``message`` again for the gate's blend to read: the gradient the blend sends each joins the norm's in the
+    pair's backward kernel, where reading the inputs themselves would add the two in a kernel of its own."""
     if hidden.is_cuda:
         return _NormedPair.apply(hidden, message, float(eps), dtype)
-    return normed_pair_eager(hidden, message, eps, dtype)
+    return normed_pair_eager(hidden, message, eps, dtype), hidden, message
 
 
 def gated_blend(hidden, message, forget_logits, gain_logits) -> torch.Tensor:
