@@ -271,7 +271,10 @@ def _scale_by_sink_backward(GRAD, ATTN, LSE, SINK, DATTN, DLSE, T, H: tl.constex
     tl.store(DLSE + bh.to(tl.int64) * T + t, tl.sum(grad * attn, 1) * share * (1.0 - share), mask=inside)
 
 
-_COPY = {"BT": 16, "BC": 128, "num_warps": 4}
+# Tokens by columns per program: the fastest of 36 for each kernel at Inkling-2-Mini's 24 heads and extent of 1024,
+# from 1k to 16k tokens on a B200.
+_SKEW = {"BT": 32, "BC": 128, "num_warps": 4}
+_UNSKEW = {"BT": 32, "BC": 64, "num_warps": 4}
 _SINK = {"BT": 64, "num_warps": 4}
 
 
@@ -286,8 +289,8 @@ def _skewed_forward(states: torch.Tensor, proj: torch.Tensor, length: int) -> to
     extent = proj.shape[-1]
     row = _forward_row(length, extent)
     flat = _flat(batch * heads, row, states.device)
-    grid = (triton.cdiv(length, _COPY["BT"]), batch * heads)
-    _skew_forward[grid](states, proj, flat, rows, *states.stride()[:3], row, heads, extent, _VECTOR, rank, **_COPY)
+    grid = (triton.cdiv(length, _SKEW["BT"]), batch * heads)
+    _skew_forward[grid](states, proj, flat, rows, *states.stride()[:3], row, heads, extent, _VECTOR, rank, **_SKEW)
     flat[: batch * heads * row].view(batch * heads, row)[:, length * (extent + _VECTOR - 1) :].zero_()
     flat[batch * heads * row :].zero_()
     return flat
@@ -297,8 +300,8 @@ def _skewed_backward(bias: torch.Tensor, length: int) -> torch.Tensor:
     batch, rows, heads, extent = bias.shape
     row = _backward_row(length, extent)
     flat = _flat(batch * heads, row, bias.device)
-    grid = (triton.cdiv(length, _COPY["BT"]), batch * heads)
-    _skew_backward[grid](bias, flat, rows, *bias.stride()[:3], row, heads, extent, _VECTOR, **_COPY)
+    grid = (triton.cdiv(length, _SKEW["BT"]), batch * heads)
+    _skew_backward[grid](bias, flat, rows, *bias.stride()[:3], row, heads, extent, _VECTOR, **_SKEW)
     per_head = flat[: batch * heads * row].view(batch * heads, row)
     per_head[:, :_VECTOR].zero_()
     per_head[:, _VECTOR + length * (extent + _VECTOR + 1) :].zero_()
@@ -358,8 +361,8 @@ class _RelativeAttentionFA4(torch.autograd.Function):
             grad_bias = grad_bias[:, :rows]
         else:
             grad_bias = torch.empty(batch, rows, heads, extent, device=proj.device, dtype=proj.dtype)
-            _unskew_backward[(triton.cdiv(rows, _COPY["BT"]), batch * heads)](
-                grad_store, grad_bias, rows, _backward_row(length, extent), heads, extent, _VECTOR, **_COPY
+            _unskew_backward[(triton.cdiv(rows, _UNSKEW["BT"]), batch * heads)](
+                grad_store, grad_bias, rows, _backward_row(length, extent), heads, extent, _VECTOR, **_UNSKEW
             )
         grad_states = grad_bias @ proj.t()
         grad_proj = torch.einsum("bthr,bthe->re", states, grad_bias) if ctx.needs_input_grad[4] else None
