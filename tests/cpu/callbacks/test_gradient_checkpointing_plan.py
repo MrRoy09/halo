@@ -389,11 +389,11 @@ def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_t
     assert resolve_policy(step, LAYERS, 120, floor_index=candidate_policies(LAYERS).index(-3)) == (-2, 120)
     # The optimizer phase is the same under every policy, so it floors the prediction.
     assert predict_peak(_memory(peak=300), LAYERS, CHECKPOINTING_OFF) == 300
-    assert plan_budget_bytes(step, 1000, ep_group_size=1) == 850
+    assert plan_budget_bytes(step, 1000, ep_group_size=1) == 900
     assert plan_budget_bytes(step, 1000, ep_group_size=8) == 750
-    assert plan_budget_bytes(_memory(non_torch_bytes=100), 1000, ep_group_size=1) == 750
+    assert plan_budget_bytes(_memory(non_torch_bytes=100), 1000, ep_group_size=1) == 800
     # 25% fragmentation at the measured step: the device holds reserved bytes, so the allocated budget shrinks.
-    assert plan_budget_bytes(_memory(reserved_peak=125), 1000, ep_group_size=1) == 680
+    assert plan_budget_bytes(_memory(reserved_peak=125), 1000, ep_group_size=1) == 720
 
 
 def test_the_last_layers_final_call_is_priced_once_in_the_backward():
@@ -546,9 +546,9 @@ def test_the_budget_takes_the_reserve_ratio_of_the_most_fragmented_rank(tmp_path
     since each device holds its own reserve."""
     run_gloo_ranks(_ratio_worker, 2, str(tmp_path))
     results = [json.loads((tmp_path / f"rank{rank}.json").read_text()) for rank in range(2)]
-    assert all(r == {"peak": 100, "reserved": 134, "budget": 850 * 100 // 134} for r in results)
-    # At this budget the fragmented rank's reserve fits its 850-byte share; at max(peak) / max(reserved) it would not.
-    assert results[0]["budget"] * 120 / 90 <= 850 < plan_budget_bytes(_memory(reserved_peak=120), 1000, 1) * 120 / 90
+    assert all(r == {"peak": 100, "reserved": 134, "budget": 900 * 100 // 134} for r in results)
+    # At this budget the fragmented rank's reserve fits its 900-byte share; at max(peak) / max(reserved) it would not.
+    assert results[0]["budget"] * 120 / 90 <= 900 < plan_budget_bytes(_memory(reserved_peak=120), 1000, 1) * 120 / 90
 
 
 def test_an_unfinished_plan_floors_the_next_launch_one_step_tighter_and_a_finished_one_sets_none():

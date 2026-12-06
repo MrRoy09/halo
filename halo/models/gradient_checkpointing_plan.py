@@ -16,7 +16,7 @@ RUN_PLAN_VERSION = 2
 CHECKPOINTING_OFF = 0
 # Device share a prediction may fill. Dropless EP routing moves the hot rank's receive count from step to
 # step, so an EP group plans with more headroom than its measured step showed.
-DENSE_BUDGET_FRACTION = 0.85
+DENSE_BUDGET_FRACTION = 0.90
 EP_BUDGET_FRACTION = 0.75
 # Declared on a model class whose runs take the plan when gradient_checkpointing_plan is left unset.
 PLANNED_BY_DEFAULT_ATTR = "_halo_plans_checkpointing_by_default"
