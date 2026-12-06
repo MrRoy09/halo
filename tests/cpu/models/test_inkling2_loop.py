@@ -31,6 +31,7 @@ from halo.models.families.inkling2 import (
     UPSTREAM_LOOP_GET_RELATIVE_DISTANCE,
     UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD,
     _block_attention_residual_forward,
+    _loop_messages,
     _message_attention_residual_forward,
     _router_forward,
     apply_inkling2_patches,
@@ -105,7 +106,7 @@ def test_the_message_residual_matches_upstreams_attention():
     partial = torch.randn(2, 5, hidden, generator=generator, dtype=torch.float64)
     for loop_layer in range(END - START):
         upstream = UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD(module, block_states, partial, loop_layer)
-        patched = _message_attention_residual_forward(module, block_states, partial, loop_layer)
+        patched = _loop_messages(module, loop_layer, block_states, partial)
         assert patched.shape == (2, 5, 4, hidden)
         torch.testing.assert_close(patched, upstream, rtol=1e-6, atol=1e-6)
 
@@ -115,6 +116,27 @@ def _count_block_calls(model) -> dict[int, int]:
     for index, layer in enumerate(model.model.layers):
         layer.mlp.register_forward_hook(lambda *_, index=index: calls.__setitem__(index, calls[index] + 1))
     return calls
+
+
+def _gradients(checkpointed: bool) -> dict[str, torch.Tensor]:
+    model = _tiny()
+    if checkpointed:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    model(input_ids=_input_ids(), labels=_input_ids()).loss.backward()
+    return {name: param.grad for name, param in model.named_parameters() if param.grad is not None}
+
+
+def test_messages_made_inside_a_checkpoint_carry_the_gradient_of_the_states_they_read():
+    """A checkpointed looped layer makes its messages from two positional states: handed them any other way, the
+    reentrant checkpoint would drop their gradient, and every parameter before them would lose its share."""
+    residual = loop_modeling.Inkling2LoopMessageAttentionResidual
+    assert residual.forward(None, "blocks", "partial", 3) == (None, "blocks", "partial", 3), (
+        "the messages are made early"
+    )
+    plain, checkpointed = _gradients(False), _gradients(True)
+    assert plain.keys() == checkpointed.keys()
+    for name, grad in plain.items():
+        torch.testing.assert_close(checkpointed[name], grad, rtol=1e-5, atol=1e-7, msg=name)
 
 
 @pytest.mark.parametrize("passes", [PASSES, 1])

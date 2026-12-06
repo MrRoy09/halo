@@ -1,8 +1,7 @@
 #!/usr/bin/env python
-"""Inkling-2-Mini under FSDP2 on one gloo rank. Each looped layer of a later pass takes its messages as an fp32
-positional input, which one process keeps fp32, so the wrap does too: a bf16 forward matches the unwrapped model bit for
-bit, where the wrap's forward-input cast would round the messages at every looped layer. And a ZeRO-2 unit never pairs
-a looped layer with an unlooped one."""
+"""Inkling-2-Mini under FSDP2 on one gloo rank. Each looped layer of a later pass makes its fp32 messages itself, from
+states at the run dtype, so under the wrap's forward-input cast a bf16 forward matches the unwrapped model bit for bit.
+And a ZeRO-2 unit never pairs a looped layer with an unlooped one."""
 
 from __future__ import annotations
 
@@ -63,32 +62,27 @@ def _one_process_bf16(model) -> torch.nn.Module:
     return reference
 
 
-@pytest.mark.parametrize(("family", "casts"), [("inkling2_text", True), ("inkling2_loop_text", False)])
-def test_the_wrap_casts_inputs_unless_a_layer_takes_fp32(family, casts):
-    assert _should_cast_forward_inputs(_tiny(family)) is casts
+@pytest.mark.parametrize("family", ["inkling2_text", "inkling2_loop_text"])
+def test_the_wrap_casts_minis_inputs_as_smalls(family):
+    assert _should_cast_forward_inputs(_tiny(family)) is True
 
 
-@pytest.mark.parametrize("cast_forward_inputs", [None, True], ids=["as resolved", "forced cast (control)"])
-def test_a_bf16_fsdp2_forward_keeps_minis_fp32_messages(single_rank_mesh, cast_forward_inputs):
+def test_a_bf16_fsdp2_forward_makes_minis_fp32_messages_inside_the_layer(single_rank_mesh):
+    """A looped layer makes its fp32 messages from the two run-dtype states it is handed, so the wrap's forward-input
+    cast rounds nothing: handed the messages themselves, it would round them at every looped layer."""
     model = _tiny("inkling2_loop_text")
     input_ids = torch.randint(
         3, TINY_INKLING2_LOOP_TEXT["vocab_size"], (1, 40), generator=torch.Generator().manual_seed(1)
     )
     expected = _loss(_one_process_bf16(model), input_ids)
 
-    cast = _should_cast_forward_inputs(model) if cast_forward_inputs is None else cast_forward_inputs
-    policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=cast)
+    policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
     apply_fsdp2_per_layer(model, single_rank_mesh, policy, False, IdentityParamSet())
-    loss = _loss(model, input_ids)
-
-    if cast_forward_inputs is None:
-        assert torch.equal(loss, expected)
-    else:
-        assert not torch.equal(loss, expected), "premise: the cast rounds the messages"
+    assert torch.equal(_loss(model, input_ids), expected)
 
 
 def test_an_image_row_runs_at_bf16_with_fp32_pixels():
-    """With the cast off, the root hands the vision tower the processor's fp32 pixels, as one process does."""
+    """One process hands the bf16 vision tower the processor's fp32 pixels."""
     torch.manual_seed(0)
     model, image_row, _ = composite_model_and_rows("inkling2_loop")
     model = _one_process_bf16(model)
