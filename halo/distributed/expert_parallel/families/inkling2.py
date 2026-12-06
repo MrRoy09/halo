@@ -10,7 +10,9 @@ import torch.nn.functional as F
 from halo.distributed.expert_parallel.moe_layer.frozen_banks import EPFrozenBankMixin
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.fused_glu import fused_glu_enabled
-from halo.kernels.moe_permute import MoEWeightedUnpermute
+from halo.kernels.grouped_mm import QUACK_GATHER_MIN_MEAN_ROWS, gathered_grouped_mm
+from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute
+from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 
@@ -61,12 +63,20 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         routed = self._routed_activation(tokens.device) if weights.requires_grad else None
         if routed is None:
             return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
-        sorted_tokens, offs, sorted_token_idx, sorted_weights, _, inv_map = self._sort_tokens_for_grouped_mm(
-            tokens, experts, weights, recv_counts=recv_counts
+        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+        sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
+            experts, weights, self.experts_per_rank, counts
         )
         sorted_weights = sorted_weights.to(output_dtype)
         with torch.amp.autocast("cuda", dtype=output_dtype):
-            glu = routed(self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype), sorted_weights)
+            # The gate|up GEMM gathers long groups' rows itself; an adapter reads the sorted rows.
+            adapted = self._expert_adapters_enabled and "gate_up_proj" in self._expert_lora_attrs
+            bank = self.gate_up_proj.to(output_dtype)
+            gate_up = None if adapted else gathered_grouped_mm(tokens, sorted_token_idx, inv_map, bank, offs)
+            if gate_up is None:
+                sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+                gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
+            glu = routed(gate_up, sorted_weights)
             expert_out = self._expert_proj(glu, "down_proj", offs, output_dtype)
         return MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.detach(), sorted_token_idx, inv_map
@@ -79,6 +89,13 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
             gate_up = torch.zeros((1, 2 * self._expert_intermediate_width()), device=device, dtype=dtype)
             operands = [gate_up.requires_grad_(True), torch.ones(1, device=device, dtype=dtype, requires_grad=True)]
             torch.autograd.grad(routed(*operands).sum(), operands)
+            # The gathering GEMM is a kernel of its own, taken from QUACK_GATHER_MIN_MEAN_ROWS rows an expert; its
+            # backward is the two the base warm-up ran.
+            rows = self.experts_per_rank * QUACK_GATHER_MIN_MEAN_ROWS
+            offs = torch.arange(1, self.experts_per_rank + 1, device=device) * QUACK_GATHER_MIN_MEAN_ROWS
+            tokens = torch.zeros((1, hidden), device=device, dtype=dtype)
+            idx = torch.zeros(rows, dtype=torch.long, device=device)
+            gathered_grouped_mm(tokens, idx, None, self.gate_up_proj.to(dtype), offs)
 
 
 class EPInkling2LoopMoELayer(EPInkling2MoELayer):

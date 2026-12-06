@@ -8,7 +8,14 @@ as a CUDA graph meets new routing with each replay, so the kernel has to read it
 import torch
 
 from halo.kernels import grouped_mm as grouped_mm_module
-from halo.kernels.grouped_mm import QUACK_MAX_MEAN_ROWS, QUACK_MIN_WIDTH, grouped_mm
+from halo.kernels.grouped_mm import (
+    QUACK_GATHER_MIN_MEAN_ROWS,
+    QUACK_MAX_MEAN_ROWS,
+    QUACK_MIN_WIDTH,
+    gathered_grouped_mm,
+    grouped_mm,
+)
+from halo.kernels.moe_permute import MoEGatherPermute
 from tests.common.harness import gpu_test_main, record_check
 
 DEV = "cuda"
@@ -70,6 +77,35 @@ def test_a_replayed_graph_reads_new_offsets():
     print(f"  captured at {COUNTS}, replayed at {moved} PASS")
 
 
+def test_the_gathering_gemm_is_the_gather_then_the_gemm():
+    """Rows read through the index inside the kernel, and their gradient reduced back onto the tokens."""
+    top_k = 2
+    counts = tuple(c * 2 for c in COUNTS[1:]) + (QUACK_GATHER_MIN_MEAN_ROWS * len(COUNTS),)  # long on average
+    tokens_n = sum(counts) // top_k
+    _, w, offs = _operands(counts, requires_grad=False)
+    slots = torch.randperm(tokens_n * top_k, device=DEV, generator=torch.Generator(device=DEV).manual_seed(3))
+    idx = slots // top_k  # sorted row -> token
+    inv_map = torch.argsort(slots).view(tokens_n, top_k)  # token slot -> sorted row
+    grads, outs = [], []
+    for fused in (True, False):
+        generator = torch.Generator(device=DEV).manual_seed(4)
+        tokens = torch.randn(tokens_n, K, device=DEV, dtype=torch.bfloat16, generator=generator).requires_grad_()
+        if fused:
+            out = gathered_grouped_mm(tokens, idx, inv_map, w, offs)
+            assert out is not None, "the gathering GEMM declined long groups of wide bf16 rows"
+        else:
+            out = grouped_mm(MoEGatherPermute.apply(tokens, idx, inv_map), w, offs=offs)
+        out.backward(torch.randn(out.shape, device=DEV, dtype=out.dtype, generator=generator))
+        outs.append(out.detach())
+        grads.append(tokens.grad)
+    assert torch.equal(*outs), f"output differs: max {(outs[0].float() - outs[1].float()).abs().max().item():.3e}"
+    assert torch.equal(*grads), f"gradient differs: max {(grads[0].float() - grads[1].float()).abs().max().item():.3e}"
+    assert gathered_grouped_mm(tokens, idx, inv_map, w.clone().requires_grad_(), offs) is None, "a training weight"
+    short = len(COUNTS) * QUACK_GATHER_MIN_MEAN_ROWS - 1
+    assert gathered_grouped_mm(tokens, idx[:short], inv_map, w, offs) is None, "short groups"
+    print(f"  {tokens_n} tokens, top-{top_k}, counts {counts}: output and token gradient equal PASS")
+
+
 def _run_forward_on_torch(x, w, offs):
     original = grouped_mm_module._quack_gemm
     grouped_mm_module._quack_gemm = lambda: None
@@ -88,6 +124,7 @@ def run(ctx) -> dict:
     record_check(checks, "quack_is_torch", test_quack_makes_torchs_output_and_gradients)
     record_check(checks, "long_groups_on_torch", test_long_groups_stay_on_torch)
     record_check(checks, "graph_replay_reads_offsets", test_a_replayed_graph_reads_new_offsets)
+    record_check(checks, "gathering_gemm", test_the_gathering_gemm_is_the_gather_then_the_gemm)
     return {"checks": checks}
 
 

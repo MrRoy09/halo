@@ -145,7 +145,11 @@ Isolated on one B200 at Inkling-2-Mini's expert shapes, 128 experts of hidden 23
 
 End to end on the Inkling-2-Mini LoRA row, one B200 at batch 1 with three launches a side, the swap takes 1,024 tokens from 8,720 to 9,387 tokens/s, 7.7% more, and 2,048 tokens from 12,933 to 13,679, 5.8% more. At 4,096 tokens it is level, 16,481 and 16,479.
 
-`tests/gpu/kernels/test_grouped_mm_quack.py` holds the equality, the row bound and the graph replay.
+From 1,024 rows per group on average, Inkling 2's layer also leaves the gather to the kernel. `gathered_grouped_mm()` hands QuACK the unsorted tokens with the sorted row index, at a 256×256 tile with a TMA gather, and the sorted copy of the rows is never written. Its backward is the input gradient and then `MoEGatherPermute`'s reduce, so the token gradient is the same to the bit. It needs a frozen gate-and-up bank with no adapter, since a weight gradient reads the sorted rows.
+
+Per call at the shapes above, a gather and torch's GEMM take 1.501 ms at 16,384 tokens and 2.690 ms at 28,672; the gathering GEMM takes 1.167 and 2.035 ms. At 8,192 tokens it is behind, 0.748 against 0.702 ms, which sets the bound. On the same row, three launches a side, it adds 1.4% at 4,096 tokens and batch 7, from 18,591 to 18,847 tokens/s, and 1.2% at 1,024 tokens and batch 16, from 21,752 to 22,013. At 16,384 tokens and batch 1 it is within noise, 19,399 and 19,586.
+
+`tests/gpu/kernels/test_grouped_mm_quack.py` holds the equality, the row bounds, the graph replay and the gathering GEMM's output and token gradient.
 
 ### Detection and disabling
 
