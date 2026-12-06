@@ -56,6 +56,32 @@ def test_the_narrowed_norm_is_the_cast_one() -> None:
         assert rel < 1e-4, f"{name} rel {rel:.2e}"
 
 
+def test_a_frozen_weight_reads_the_output_back() -> None:
+    """Under a frozen weight the backward reads the bf16 output in the fp32 input's place: an input nothing else
+    holds is freed by the forward's end, and the gradient is the cast norm's within bf16 rounding. A weight holding a
+    zero cannot give the input back, so it keeps the input and the exact gradient."""
+    torch.manual_seed(2)
+    x = torch.randn(ROWS, DIM, device="cuda") * 3
+    grad = torch.randn(ROWS, DIM, device="cuda").to(torch.bfloat16)
+    weight = (torch.randn(DIM, device="cuda") * 0.5 + 1).to(torch.bfloat16)
+    zeroed = weight.clone()
+    zeroed[5] = 0
+
+    def run(fn, weight):
+        leaf = x.clone().requires_grad_()
+        before = torch.cuda.memory_allocated()
+        y = fn(leaf * 1, weight)
+        held = torch.cuda.memory_allocated() - before
+        y.backward(grad)
+        return leaf.grad, held
+
+    for name, frozen, tol, holds_input in (("zero-free", weight, 2e-2, False), ("zeroed", zeroed, 1e-4, True)):
+        (got, held), (want, _) = run(_narrowed, frozen), run(_cast, frozen)
+        rel = max_abs_rel_err(got, want)
+        assert rel < tol, f"{name}: dx rel {rel:.2e}"
+        assert (held >= x.numel() * x.element_size()) == holds_input, f"{name}: {held} bytes held past the forward"
+
+
 def test_a_shared_output_keeps_the_input_gradient() -> None:
     """Three consumers of one norm output: the narrowed path sums their bf16 gradients in bf16, the cast path in
     fp32; both are measured against fp64."""
@@ -127,6 +153,7 @@ def run(ctx) -> dict:
     )
     checks: dict[str, bool] = {}
     record_check(checks, "narrowed_is_cast", test_the_narrowed_norm_is_the_cast_one)
+    record_check(checks, "frozen_weight_reads_output", test_a_frozen_weight_reads_the_output_back)
     record_check(checks, "shared_output_gradient", test_a_shared_output_keeps_the_input_gradient)
     record_check(checks, "tiny_inkling_step", lambda: test_a_tiny_inkling_step_runs_the_narrowed_norms(path))
     return {"checks": checks}
