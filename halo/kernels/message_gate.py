@@ -176,14 +176,15 @@ def _sigmoid_gate_fwd_kernel(attn_ptr, gate_ptr, out_ptr, n, BLOCK: tl.constexpr
 
 
 @triton.jit
-def _sigmoid_gate_bwd_kernel(attn_ptr, gate_ptr, dout_ptr, dattn_ptr, dgate_ptr, n, BLOCK: tl.constexpr):
+def _sigmoid_gate_bwd_kernel(out_ptr, gate_ptr, dout_ptr, dattn_ptr, dgate_ptr, n, BLOCK: tl.constexpr):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
-    a = tl.load(attn_ptr + offs, mask=mask).to(tl.float32)
+    out = tl.load(out_ptr + offs, mask=mask).to(tl.float32)
     s = tl.sigmoid(tl.load(gate_ptr + offs, mask=mask).to(tl.float32))
     dout = tl.load(dout_ptr + offs, mask=mask).to(tl.float32)
     tl.store(dattn_ptr + offs, dout * s, mask=mask)
-    tl.store(dgate_ptr + offs, dout * a * s * (1 - s), mask=mask)
+    # attn * s is the output, which the projection after the gate holds for its own backward.
+    tl.store(dgate_ptr + offs, dout * out * (1 - s), mask=mask)
 
 
 @triton.jit
@@ -422,17 +423,17 @@ class _SigmoidGate(torch.autograd.Function):
         n = out.numel()
         if n:
             _sigmoid_gate_fwd_kernel[_flat_grid(n)](attn, gate_logits, out, n, BLOCK=_BLOCK)
-        ctx.save_for_backward(attn, gate_logits)
+        ctx.save_for_backward(out, gate_logits)
         return out
 
     @staticmethod
     def backward(ctx, grad_out):
-        attn, gate_logits = ctx.saved_tensors
-        dattn, dgate = torch.empty_like(attn), torch.empty_like(gate_logits)
-        n = attn.numel()
+        out, gate_logits = ctx.saved_tensors
+        dattn, dgate = torch.empty_like(out), torch.empty_like(gate_logits)
+        n = out.numel()
         if n:
             _sigmoid_gate_bwd_kernel[_flat_grid(n)](
-                attn, gate_logits, grad_out.contiguous(), dattn, dgate, n, BLOCK=_BLOCK
+                out, gate_logits, grad_out.contiguous(), dattn, dgate, n, BLOCK=_BLOCK
             )
         return dattn, dgate
 

@@ -1,6 +1,7 @@
 """Inkling 2's L2 clip of each head vector, optionally after a learned per-head scale: ``s = x * scale`` and
 ``s * min(1, threshold / (|s| + 1e-6))`` in fp32, cast back, then optionally a per-token factor, cast back again, as
-one Triton kernel per direction over rows of ``head_dim``."""
+one Triton kernel per direction over rows of ``head_dim``. With a frozen scale the backward reads the output, which the
+attention after the clip holds, and each row's norm, in place of the input."""
 
 from __future__ import annotations
 
@@ -63,6 +64,7 @@ def _fwd_kernel(
     scale_ptr,
     tau_ptr,
     out_ptr,
+    norm_ptr,
     n_tokens,
     n_heads,
     head_dim,
@@ -75,7 +77,10 @@ def _fwd_kernel(
     first = tl.program_id(0).to(tl.int64) * TOKENS
     x, w, offsets, mask = _scaled_rows(x_ptr, scale_ptr, first, n_tokens, n_heads, head_dim, HAS_SCALE, BLOCK, TOKENS)
     s = x * w
-    factor = tl.minimum(threshold / (tl.sqrt(tl.sum(s * s, axis=1)) + _NORM_FLOOR), 1.0)
+    norm = tl.sqrt(tl.sum(s * s, axis=1))
+    tokens = first + tl.arange(0, TOKENS)
+    tl.store(norm_ptr + tokens * n_heads + tl.program_id(1), norm, mask=tokens < n_tokens)
+    factor = tl.minimum(threshold / (norm + _NORM_FLOOR), 1.0)
     out = s * factor[:, None]
     if HAS_TAU:
         # The clip rounds to the output dtype before the factor multiplies it, as the two modules it stands for do.
@@ -88,6 +93,7 @@ def _bwd_kernel(
     x_ptr,
     scale_ptr,
     tau_ptr,
+    norm_ptr,
     dout_ptr,
     dx_ptr,
     dscale_ptr,
@@ -102,6 +108,7 @@ def _bwd_kernel(
     TOKENS: tl.constexpr,
     TILES: tl.constexpr,
 ):
+    """``x_ptr`` is the input where the scale takes a gradient, which reads it, and the output elsewhere."""
     dscale = tl.zeros((TOKENS, BLOCK), dtype=tl.float32)
     for tile in range(TILES):
         first = (tl.program_id(0).to(tl.int64) * TILES + tile) * TOKENS
@@ -111,9 +118,19 @@ def _bwd_kernel(
         dout = tl.load(dout_ptr + offsets, mask=mask, other=0.0).to(tl.float32)
         if HAS_TAU:
             dout = (dout * _token_factor(tau_ptr, first, n_tokens, TOKENS)).to(dx_ptr.dtype.element_ty).to(tl.float32)
-        s = x * w
-        norm = tl.sqrt(tl.sum(s * s, axis=1))
-        ratio = threshold / (norm + _NORM_FLOOR)
+        if SCALE_GRAD:
+            s = x * w
+            norm = tl.sqrt(tl.sum(s * s, axis=1))
+            ratio = threshold / (norm + _NORM_FLOOR)
+        else:
+            tokens = first + tl.arange(0, TOKENS)
+            norm = tl.load(norm_ptr + tokens * n_heads + tl.program_id(1), mask=tokens < n_tokens, other=1.0)
+            ratio = threshold / (norm + _NORM_FLOOR)
+            # The output is the scaled input times what the forward multiplied it by; times zero, no gradient passes.
+            carried = tl.minimum(ratio, 1.0)[:, None]
+            if HAS_TAU:
+                carried = carried * _token_factor(tau_ptr, first, n_tokens, TOKENS)
+            s = tl.where(carried != 0.0, x / carried, 0.0)
         # torch's clamp passes the gradient at the bound, so the factor depends on the norm wherever ratio <= 1.
         # d ratio/d s = -threshold / (norm + floor)^2 * s / norm; a clipped row has a norm far from zero.
         coef = tl.where(ratio <= 1.0, -ratio / (norm + _NORM_FLOOR) / norm * tl.sum(s * dout, axis=1), 0.0)
@@ -142,6 +159,7 @@ class _L2Clip(torch.autograd.Function):
         n_heads = 1 if scale is None else scale.shape[0]
         flat = x.contiguous().view(-1, n_heads, head_dim)
         out = torch.empty_like(flat)
+        norm = torch.empty(flat.shape[:2], device=flat.device, dtype=torch.float32)
         grid, tile = _launch_args(flat.shape[0], n_heads, head_dim, _FWD_LAUNCH)
         if flat.numel():
             _fwd_kernel[grid](
@@ -149,6 +167,7 @@ class _L2Clip(torch.autograd.Function):
                 scale,
                 tau,
                 out,
+                norm,
                 flat.shape[0],
                 n_heads,
                 head_dim,
@@ -157,15 +176,16 @@ class _L2Clip(torch.autograd.Function):
                 HAS_TAU=tau is not None,
                 **tile,
             )
-        ctx.save_for_backward(flat, scale, tau)
+        ctx.scale_grad = scale is not None and ctx.needs_input_grad[1]
+        ctx.save_for_backward(flat if ctx.scale_grad else out, scale, tau, norm)
         ctx.threshold, ctx.shape = threshold, x.shape
         return out.view(x.shape)
 
     @staticmethod
     def backward(ctx, grad_out):
-        flat, scale, tau = ctx.saved_tensors
+        flat, scale, tau, norm = ctx.saved_tensors
         n_tokens, n_heads, head_dim = flat.shape
-        scale_grad = scale is not None and ctx.needs_input_grad[1]
+        scale_grad = ctx.scale_grad
         dx = torch.empty_like(flat)
         grid, tile = _launch_args(n_tokens, n_heads, head_dim, _BWD_LAUNCH)
         # One partial scale gradient per program.
@@ -175,6 +195,7 @@ class _L2Clip(torch.autograd.Function):
                 flat,
                 scale,
                 tau,
+                norm,
                 grad_out.contiguous().view(flat.shape),
                 dx,
                 dscale,

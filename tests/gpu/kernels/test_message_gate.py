@@ -11,7 +11,7 @@ from transformers.models.inkling2_loop.modeling_inkling2_loop import (
     Inkling2LoopRMSNorm,
 )
 
-from halo.kernels.message_gate import normed_pair, normed_pair_eager
+from halo.kernels.message_gate import normed_pair, normed_pair_eager, sigmoid_gate
 from halo.kernels.rms_norm import OUTPUT_DTYPE_ATTR, narrowed_rms_norm
 from halo.models.families.inkling2 import _gated_output_projection_forward, _message_gate_forward
 from tests.common.harness import gpu_test_main, record_check
@@ -179,6 +179,17 @@ def test_the_output_projection_is_the_eager_one():
     )
 
 
+def test_the_output_gate_holds_no_attention_output():
+    """The gate's backward reads its output, which the projection after it holds: an attention output nothing else
+    holds is freed by the forward's end."""
+    attn = torch.randn(2, 4096, HEADS * HEAD_DIM, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    logits = torch.randn_like(attn)
+    before = torch.cuda.memory_allocated()
+    out = sigmoid_gate(attn * 1, logits)
+    held, size = torch.cuda.memory_allocated() - before, out.numel() * out.element_size()
+    assert held < 1.25 * size, f"the gate holds {held} bytes past its forward, its output being {size}"
+
+
 @gpu_test_main(exact_world_size=1, prefix="message_gate", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -203,6 +214,7 @@ def run(ctx) -> dict:
         )
     record_check(checks, "strided_message_in_place", test_a_message_unbound_from_the_stack_is_read_in_place)
     record_check(checks, "output_projection_is_eager", test_the_output_projection_is_the_eager_one)
+    record_check(checks, "output_gate_holds_no_attention_output", test_the_output_gate_holds_no_attention_output)
     return {"checks": checks}
 
 
