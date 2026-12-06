@@ -63,6 +63,41 @@ def test_a_width_off_the_column_block_is_the_eager_one():
     assert rel < 1e-4, f"rel {rel:.2e}"
 
 
+def test_the_halves_of_one_tensor_take_one_gradient():
+    """``chunk``'s two halves run packed and match two separate tensors; a half cut from the graph, or one a hook
+    watches, runs unpacked, so the cut and the hook hold."""
+    torch.manual_seed(0)
+    gate_up = (torch.randn(333, 2 * WIDTH, device="cuda") * 30).bfloat16()
+    grad = torch.randn(333, WIDTH, device="cuda").bfloat16()
+
+    def run(split):
+        leaf = gate_up.clone().requires_grad_(True)
+        out = softcapped_glu(*split(leaf), 4.0, 25.0)
+        out.backward(grad)
+        return out, leaf.grad
+
+    def cut(leaf):
+        gate, up = leaf.chunk(2, dim=-1)
+        return gate.detach(), up
+
+    def hooked(leaf):
+        gate, up = leaf.chunk(2, dim=-1)
+        gate.register_hook(lambda g: g * 0)
+        return gate, up
+
+    packed, packed_grad = run(lambda leaf: leaf.chunk(2, dim=-1))
+    apart, apart_grad = run(lambda leaf: (leaf[:, :WIDTH].clone(), leaf[:, WIDTH:].clone()))
+    assert "Packed" in type(packed.grad_fn).__name__ and "Packed" not in type(apart.grad_fn).__name__
+    assert torch.equal(packed, apart) and torch.equal(packed_grad, apart_grad)
+    for split in (cut, hooked):
+        out, leaf_grad = run(split)
+        assert "Packed" not in type(out.grad_fn).__name__
+        assert torch.equal(out, apart) and torch.equal(leaf_grad[:, WIDTH:], apart_grad[:, WIDTH:])
+        assert leaf_grad[:, :WIDTH].abs().max() == 0, "a gate cut from the graph or zeroed by its hook took a gradient"
+    with torch.no_grad():
+        assert torch.equal(softcapped_glu(*gate_up.chunk(2, dim=-1), 4.0, 25.0), apart)
+
+
 @gpu_test_main(exact_world_size=1, prefix="softcapped_glu", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -77,6 +112,7 @@ def run(ctx) -> dict:
                 ),
             )
     record_check(checks, "caps_are_not_swapped", test_the_caps_are_not_swapped)
+    record_check(checks, "halves_of_one_tensor_take_one_gradient", test_the_halves_of_one_tensor_take_one_gradient)
     record_check(checks, "width_off_the_column_block", test_a_width_off_the_column_block_is_the_eager_one)
     return {"checks": checks}
 

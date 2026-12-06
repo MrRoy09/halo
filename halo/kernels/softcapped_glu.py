@@ -32,6 +32,7 @@ def _fwd_kernel(
     n_rows,
     stride_gate,
     stride_up,
+    stride_out,
     gate_cap,
     up_cap,
     WIDTH: tl.constexpr,
@@ -46,7 +47,7 @@ def _fwd_kernel(
     g = tl.load(gate_ptr + rows * stride_gate + cols, mask=mask).to(tl.float32)
     u = tl.load(up_ptr + rows * stride_up + cols, mask=mask).to(tl.float32)
     out = tanh(g / gate_cap) * gate_cap * tl.sigmoid(g) * (tanh(u / up_cap) * up_cap)
-    tl.store(out_ptr + rows * WIDTH + cols, out, mask=mask)
+    tl.store(out_ptr + rows * stride_out + cols, out, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -59,6 +60,7 @@ def _bwd_kernel(
     n_rows,
     stride_gate,
     stride_up,
+    stride_grad,
     gate_cap,
     up_cap,
     WIDTH: tl.constexpr,
@@ -78,8 +80,8 @@ def _bwd_kernel(
     # d softcap(x, c)/dx = 1 - tanh(x/c)^2; d sigmoid/dx = s(1 - s).
     dgate = dout * up_term * ((1.0 - tg * tg) * s + tg * gate_cap * s * (1.0 - s))
     dup = dout * gate_term * (1.0 - tu * tu)
-    tl.store(dgate_ptr + rows * WIDTH + cols, dgate, mask=mask)
-    tl.store(dup_ptr + rows * WIDTH + cols, dup, mask=mask)
+    tl.store(dgate_ptr + rows * stride_grad + cols, dgate, mask=mask)
+    tl.store(dup_ptr + rows * stride_grad + cols, dup, mask=mask)
 
 
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
@@ -89,6 +91,7 @@ def _as_rows(t: torch.Tensor) -> torch.Tensor:
 
 
 def _launch(kernel, gate: torch.Tensor, up: torch.Tensor, *buffers: torch.Tensor, caps: tuple[float, float]) -> None:
+    """``buffers`` end with the tensors the kernel writes, which share a row stride."""
     n_rows, width = gate.shape
     kernel[(triton.cdiv(n_rows, _BLOCK_ROWS), triton.cdiv(width, _BLOCK_COLS))](
         gate,
@@ -97,6 +100,7 @@ def _launch(kernel, gate: torch.Tensor, up: torch.Tensor, *buffers: torch.Tensor
         n_rows,
         gate.stride(0),
         up.stride(0),
+        buffers[-1].stride(0),
         *caps,
         WIDTH=width,
         BLOCK_R=_BLOCK_ROWS,
@@ -124,8 +128,64 @@ class _SoftcappedGLU(torch.autograd.Function):
         return dgate.view(ctx.shape), dup.view(ctx.shape), None, None
 
 
+class _PackedSoftcappedGLU(torch.autograd.Function):
+    """Over ``[gate | up]`` as one tensor: the backward writes its gradient's two halves in place, where autograd
+    would concatenate the two the unpacked function returns."""
+
+    @staticmethod
+    def forward(ctx, gate_up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
+        rows = gate_up.view(-1, gate_up.shape[-1])
+        width = rows.shape[1] // 2
+        out = torch.empty(rows.shape[0], width, device=rows.device, dtype=rows.dtype)
+        _launch(_fwd_kernel, rows[:, :width], rows[:, width:], out, caps=(gate_cap, up_cap))
+        ctx.save_for_backward(rows)
+        ctx.caps, ctx.shape = (gate_cap, up_cap), gate_up.shape
+        return out.view(*gate_up.shape[:-1], width)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (rows,) = ctx.saved_tensors
+        width = rows.shape[1] // 2
+        grad = torch.empty_like(rows)
+        _launch(
+            _bwd_kernel,
+            rows[:, :width],
+            rows[:, width:],
+            grad_out.contiguous().view(-1, width),
+            grad[:, :width],
+            grad[:, width:],
+            caps=ctx.caps,
+        )
+        return grad.view(ctx.shape), None, None
+
+
+def _packed(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor | None:
+    """The tensor ``gate`` and ``up`` are the two halves of, as one ``chunk`` of the expert path's ``[gate | up]``
+    makes them, or None: a gradient sent to it is then the one autograd would send through the two halves."""
+    base, width = gate._base, gate.shape[-1]
+    if base is None or up._base is not base or not base.is_contiguous():
+        return None
+    halves = (
+        gate.shape == up.shape
+        and base.shape == (*gate.shape[:-1], 2 * width)
+        and gate.stride() == up.stride() == base.stride()
+        and gate.storage_offset() == base.storage_offset()
+        and up.storage_offset() == base.storage_offset() + width
+    )
+    one_node = (
+        gate.requires_grad == up.requires_grad == base.requires_grad
+        and gate.grad_fn is up.grad_fn
+        and gate._backward_hooks is None
+        and up._backward_hooks is None
+    )
+    return base if halves and one_node else None
+
+
 def softcapped_glu(gate: torch.Tensor, up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
     """The fused kernel on CUDA, the eager body elsewhere and under ``HALO_FUSED_GLU=0``."""
     if gate.is_cuda and fused_glu_enabled():
+        gate_up = _packed(gate, up)
+        if gate_up is not None:
+            return _PackedSoftcappedGLU.apply(gate_up, float(gate_cap), float(up_cap))
         return _SoftcappedGLU.apply(gate, up, float(gate_cap), float(up_cap))
     return softcapped_glu_eager(gate, up, gate_cap, up_cap)
