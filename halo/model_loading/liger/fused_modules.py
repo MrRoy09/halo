@@ -14,7 +14,7 @@ from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.kernels.rms_norm import OUTPUT_DTYPE_ATTR, narrowed_rms_norm
-from halo.kernels.softcapped_glu import softcapped_glu
+from halo.kernels.softcapped_glu import routed_softcapped_glu, softcapped_glu
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -208,6 +208,9 @@ def _softcapped_glu_class(original: type) -> type:
     class _FusedSoftcappedGLU(original):
         def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
             return softcapped_glu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
+
+        def routed(self, gate_up: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+            return routed_softcapped_glu(gate_up, weights, self.gate_softcap.softcap, self.up_softcap.softcap)
 
     return _rebrand(_FusedSoftcappedGLU, original, "softcapped_glu")
 

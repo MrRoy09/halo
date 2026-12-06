@@ -16,6 +16,8 @@ from halo.kernels.fused_glu import fused_glu_enabled
 _BLOCK_ROWS = 8
 _BLOCK_COLS = 128
 _WARPS = 4
+# The routed backward holds whole rows: the fastest of 45 tiles and warp counts at the same shape, by 10%.
+_ROUTED_WARPS = 8
 
 
 def softcapped_glu_eager(gate: torch.Tensor, up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
@@ -82,6 +84,45 @@ def _bwd_kernel(
     dup = dout * gate_term * (1.0 - tu * tu)
     tl.store(dgate_ptr + rows * stride_grad + cols, dgate, mask=mask)
     tl.store(dup_ptr + rows * stride_grad + cols, dup, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _routed_bwd_kernel(
+    gate_up_ptr,
+    dout_ptr,
+    weight_ptr,
+    grad_ptr,
+    dweight_ptr,
+    n_rows,
+    gate_cap,
+    up_cap,
+    WIDTH: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """:func:`_bwd_kernel` over whole rows of a dense ``[gate | up]``, which also sums each row's
+    ``<dout, out> / weight``."""
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
+    in_rows = rows < n_rows
+    dot = tl.zeros((BLOCK_R,), dtype=tl.float32)
+    for start in tl.static_range(0, WIDTH, BLOCK_C):
+        cols = (start + tl.arange(0, BLOCK_C))[None, :]
+        mask = in_rows[:, None] & (cols < WIDTH)
+        gate_at = rows[:, None] * (2 * WIDTH) + cols
+        # A lane masked off reads zeros, which add nothing to the row's sum.
+        g = tl.load(gate_up_ptr + gate_at, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(gate_up_ptr + gate_at + WIDTH, mask=mask, other=0.0).to(tl.float32)
+        dout = tl.load(dout_ptr + rows[:, None] * WIDTH + cols, mask=mask, other=0.0).to(tl.float32)
+        tg, tu, s = tanh(g / gate_cap), tanh(u / up_cap), tl.sigmoid(g)
+        gate_term, up_term = tg * gate_cap * s, tu * up_cap
+        dgate = dout * up_term * ((1.0 - tg * tg) * s + tg * gate_cap * s * (1.0 - s))
+        dup = dout * gate_term * (1.0 - tu * tu)
+        tl.store(grad_ptr + gate_at, dgate, mask=mask)
+        tl.store(grad_ptr + gate_at + WIDTH, dup, mask=mask)
+        dot += tl.sum(dout * gate_term * up_term, axis=1)
+    weight = tl.load(weight_ptr + rows, mask=in_rows, other=1.0).to(tl.float32)
+    # A row weighted by zero sent no gradient here to read its weight's from.
+    tl.store(dweight_ptr + rows, tl.where(weight != 0.0, dot / weight, 0.0), mask=in_rows)
 
 
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
@@ -157,6 +198,50 @@ class _PackedSoftcappedGLU(torch.autograd.Function):
             caps=ctx.caps,
         )
         return grad.view(ctx.shape), None, None
+
+
+class _RoutedSoftcappedGLU(torch.autograd.Function):
+    """The packed activation of rows the loss reads only as ``weights[row] * linear(out[row])``, a linear map with no
+    bias. The gradient of ``weights[row]`` is then ``<grad_out[row], out[row]> / weights[row]``, which the backward
+    kernel sums from the operands it reads, so nothing holds ``linear(out)`` for it."""
+
+    @staticmethod
+    def forward(ctx, gate_up: torch.Tensor, weights: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
+        width = gate_up.shape[1] // 2
+        out = torch.empty(gate_up.shape[0], width, device=gate_up.device, dtype=gate_up.dtype)
+        _launch(_fwd_kernel, gate_up[:, :width], gate_up[:, width:], out, caps=(gate_cap, up_cap))
+        ctx.save_for_backward(gate_up, weights)
+        ctx.caps = (gate_cap, up_cap)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        gate_up, weights = ctx.saved_tensors
+        n_rows, width = gate_up.shape[0], gate_up.shape[1] // 2
+        grad, grad_weights = torch.empty_like(gate_up), torch.empty_like(weights)
+        _routed_bwd_kernel[(triton.cdiv(n_rows, _BLOCK_ROWS),)](
+            gate_up,
+            grad_out.contiguous(),
+            weights,
+            grad,
+            grad_weights,
+            n_rows,
+            *ctx.caps,
+            WIDTH=width,
+            BLOCK_R=_BLOCK_ROWS,
+            BLOCK_C=_BLOCK_COLS,
+            num_warps=_ROUTED_WARPS,
+        )
+        return grad, grad_weights, None, None
+
+
+def routed_softcapped_glu(
+    gate_up: torch.Tensor, weights: torch.Tensor, gate_cap: float, up_cap: float
+) -> torch.Tensor:
+    """:func:`softcapped_glu` over the CUDA rows ``[rows, gate | up]``, which also sends ``weights`` (``[rows]``) their
+    gradient where the loss reads each output row only as ``weights[row] * linear(out[row])`` with no bias. The
+    caller then hands whatever applies ``weights`` a detached copy."""
+    return _RoutedSoftcappedGLU.apply(gate_up.contiguous(), weights.contiguous(), float(gate_cap), float(up_cap))
 
 
 def _packed(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor | None:

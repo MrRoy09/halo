@@ -11,7 +11,9 @@ import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.expert_lora import ExpertLoraTarget
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.fused_glu import fused_glu_enabled
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, build_frozen_banks, frozen_bank_grouped_mm
+from halo.kernels.moe_permute import MoEWeightedUnpermute
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 # This layer's buffers per frozen projection: packed data, block scales, NVFP4's per-expert global scale.
@@ -81,6 +83,48 @@ class EPInkling2MoELayer(EPGroupLimitedMoELayerBase):
                 f"sync exports. Save the adapters, or train from a bf16 checkpoint without frozen_quantized_experts."
             )
         return super().start_gather_expert_state_dict(**kwargs)
+
+    def _routed_activation(self, device: torch.device):
+        """The fused activation's form that sends the routing weights their gradient, where the experts after it are
+        one linear map: bf16 banks stored fused, so no expert TP and no quantized GEMM. None elsewhere."""
+        linear = self._lowp is None and not self.has_frozen_banks and self._stores_fused_glu
+        if not (linear and device.type == "cuda" and fused_glu_enabled()):
+            return None
+        return getattr(self.act_fn, "routed", None)
+
+    def _compute_experts_grouped(
+        self,
+        tokens: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        output_dtype: torch.dtype,
+        *,
+        recv_counts: tuple[int, ...] | None,
+    ) -> torch.Tensor:
+        """The combine keeps every ``[hidden]`` expert output row for one gradient, its routing weight's. Through
+        :meth:`_routed_activation` the activation's backward forms that gradient from the operands it reads, and the
+        combine, handed the weights detached, keeps no row."""
+        routed = self._routed_activation(tokens.device) if weights.requires_grad else None
+        if routed is None:
+            return super()._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+        sorted_tokens, offs, sorted_token_idx, sorted_weights, _, inv_map = self._sort_tokens_for_grouped_mm(
+            tokens, experts, weights, recv_counts=recv_counts
+        )
+        sorted_weights = sorted_weights.to(output_dtype)
+        with torch.amp.autocast("cuda", dtype=output_dtype):
+            glu = routed(self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype), sorted_weights)
+            expert_out = self._expert_proj(glu, "down_proj", offs, output_dtype)
+        return MoEWeightedUnpermute.apply(
+            expert_out.to(output_dtype).contiguous(), sorted_weights.detach(), sorted_token_idx, inv_map
+        )
+
+    def _warm_expert_gemm(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
+        super()._warm_expert_gemm(device, dtype, hidden)
+        routed = self._routed_activation(device)
+        if routed is not None:
+            gate_up = torch.zeros((1, 2 * self._expert_intermediate_width()), device=device, dtype=dtype)
+            operands = [gate_up.requires_grad_(True), torch.ones(1, device=device, dtype=dtype, requires_grad=True)]
+            torch.autograd.grad(routed(*operands).sum(), operands)
 
     @property
     def _stores_fused_glu(self) -> bool:
