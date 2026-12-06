@@ -396,6 +396,16 @@ def test_resolve_policy_takes_the_least_recompute_that_fits_a_reserved_and_non_t
     assert plan_budget_bytes(_memory(reserved_peak=125), 1000, ep_group_size=1) == 680
 
 
+def test_the_last_layers_final_call_is_priced_once_in_the_backward():
+    """The measured backward peak holds the last layer's recompute, so unchecked its held bytes are in the peak
+    already; a policy that keeps the last layer checkpointed prices every unchecked layer in full."""
+    step, once = _memory(head_phase_peak=0), _memory(head_phase_peak=0, final_call_held_bytes=10)
+    assert predict_peak(step, LAYERS, -2) == 120 and predict_peak(once, LAYERS, -2) == 110
+    assert predict_peak(once, LAYERS, 1, (0, 1)) == predict_peak(step, LAYERS, 1, (0, 1)) == 120
+    # With no layer checkpointed the backward loses a whole recompute, the final call's bytes among it.
+    assert predict_peak(once, LAYERS, CHECKPOINTING_OFF) == predict_peak(step, LAYERS, CHECKPOINTING_OFF)
+
+
 # Three layers in the middle hold three passes each, as a looped layer does.
 _LOOPED_HELD = (10, 10, 10, 30, 30, 30, 10, 10)
 

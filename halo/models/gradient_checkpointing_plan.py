@@ -31,7 +31,9 @@ class StepMemory:
     optimizer step; ``layer_recompute_bytes`` is what one layer's recompute leaves allocated (its uncheckpointed saved
     set) and ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL buffers).
     ``layer_held_bytes`` is, per layer, what its recomputes in one micro-step left allocated past their inputs: what
-    the layer holds unchecked, every pass of a looped one counted; empty prices each layer at the largest recompute."""
+    the layer holds unchecked, every pass of a looped one counted; empty prices each layer at the largest recompute.
+    ``final_call_held_bytes`` is that of the last layer's last call alone, the first recompute of a backward; 0 where
+    the model's last call is another layer's."""
 
     peak: int
     head_phase_peak: int
@@ -41,6 +43,7 @@ class StepMemory:
     reserved_peak: int
     non_torch_bytes: int
     layer_held_bytes: tuple[int, ...] = ()
+    final_call_held_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -154,13 +157,18 @@ def predict_peak(
 ) -> int:
     """A layer that stops being checkpointed holds its ``layer_held_bytes`` more through the forward and the backward,
     and with no layer checkpointed the backward loses its recompute; the optimizer phase, after the activations are
-    freed, is the same under every policy."""
+    freed, is the same under every policy. The measured backward peak already holds the last layer's final call, as
+    its recompute, so unchecked that call is priced once: it is freed before any other layer's backward starts."""
     unchecked = {index for index in range(num_layers) if not is_checkpointed(index, num_layers, every_n_layers)} | set(
         unchecked_layers
     )
     extra = sum(nbytes for index, nbytes in enumerate(_held_bytes(step, num_layers)) if index in unchecked)
     head_phase = step.head_phase_peak + extra
-    backward = step.backward_peak + extra - (step.layer_recompute_bytes if len(unchecked) == num_layers else 0)
+    if len(unchecked) == num_layers:
+        priced_twice = step.layer_recompute_bytes
+    else:
+        priced_twice = step.final_call_held_bytes if num_layers - 1 in unchecked else 0
+    backward = step.backward_peak + extra - priced_twice
     return max(head_phase, backward, step.peak)
 
 

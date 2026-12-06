@@ -102,6 +102,8 @@ class StepMemoryProbe:
         # Per layer: its recomputes' bytes past their inputs, summed over this micro-step's calls and the largest sum.
         self._micro_held = [0] * len(self._checkpoint_funcs)
         self._held = [0] * len(self._checkpoint_funcs)
+        # The last layer's last call, the first recompute of a micro-step's backward: the least over micro-steps.
+        self._final_call_held: int | None = None
         for index, (layer, checkpoint) in enumerate(self._checkpoint_funcs.items()):
             layer._gradient_checkpointing_func = self._measuring(index, checkpoint)
         self._early_stop = torch.utils.checkpoint.set_checkpoint_early_stop(False)
@@ -131,6 +133,7 @@ class StepMemoryProbe:
             reserved_peak=self._reader.reserved_peak(),
             non_torch_bytes=self._reader.non_torch(),
             layer_held_bytes=tuple(self._held),
+            final_call_held_bytes=self._final_call_held or 0,
         )
 
     def _close_micro_step(self) -> None:
@@ -155,7 +158,8 @@ class StepMemoryProbe:
                 self._layer_input = args[0].untyped_storage().nbytes()
                 self.tokens = max(self.tokens, args[0].numel() // args[0].shape[-1])
             return function(*args, **kwargs)
-        if not self._in_backward_recompute:
+        first = not self._in_backward_recompute
+        if first:
             self._head_phase_peak = max(self._head_phase_peak, self._reader.peak())
             self._in_backward_recompute = True
         start = self._reader.allocated()
@@ -164,15 +168,19 @@ class StepMemoryProbe:
         self._recompute.append(recompute)
         layer_input = args[0].untyped_storage().nbytes() if args and isinstance(args[0], torch.Tensor) else 0
         self._micro_held[index] += recompute - layer_input
+        if first:
+            held = max(recompute - layer_input, 0) if index == len(self._held) - 1 else 0
+            self._final_call_held = held if self._final_call_held is None else min(self._final_call_held, held)
         return output
 
 
 def step_memory_across_ranks(local: StepMemory) -> StepMemory:
-    """COLLECTIVE, one all-reduce: the input takes the world MIN and the rest the MAX, since the prediction shrinks
-    with the input and grows with the peaks and recompute and held bytes, and the budget shrinks with non-torch bytes
-    and the reserved ratio. The ratio is each rank's own; the world's reserved peak is the world peak at the largest."""
+    """COLLECTIVE, one all-reduce: the input and the final call take the world MIN and the rest the MAX, since the
+    prediction shrinks with those two and grows with the peaks and recompute and held bytes, and the budget shrinks with
+    non-torch bytes and the reserved ratio. The ratio is each rank's own; the world's reserved peak is the world peak
+    at the largest."""
     ratio = -(-local.reserved_peak * RESERVED_RATIO_SCALE // max(local.peak, 1))
-    peak, head, backward, recompute, neg_input, world_ratio, non_torch, *held = rank_max(
+    peak, head, backward, recompute, neg_input, world_ratio, non_torch, neg_final, *held = rank_max(
         [
             local.peak,
             local.head_phase_peak,
@@ -181,11 +189,12 @@ def step_memory_across_ranks(local: StepMemory) -> StepMemory:
             -local.layer_input_bytes,
             ratio,
             local.non_torch_bytes,
+            -local.final_call_held_bytes,
             *local.layer_held_bytes,
         ]
     )
     reserved = -(-peak * world_ratio // RESERVED_RATIO_SCALE)
-    return StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch, tuple(held))
+    return StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch, tuple(held), -neg_final)
 
 
 def agree_plan(plan: GradientCheckpointingPlan) -> None:
