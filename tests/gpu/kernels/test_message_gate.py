@@ -112,6 +112,19 @@ def test_the_gate_handed_its_norm_is_the_norm_of_the_gate(trained_norm):
     assert (norm.weight.grad is not None) == trained_norm
 
 
+def test_the_gate_handed_its_norm_holds_neither_input():
+    """The backwards of the gate read the normed pair its projections were handed, so a hidden state and a message
+    stack nothing else holds are freed by the forward's end."""
+    gate, norm = _message_gate(torch.bfloat16), _LayerNorm(False)
+    hidden = torch.randn(2, 4096, HIDDEN, device="cuda", requires_grad=True)
+    messages = torch.randn(2, 4096, 4, HIDDEN, device="cuda", requires_grad=True)
+    before = torch.cuda.memory_allocated()
+    out = _message_gate_forward(gate, hidden * 1, (messages * 1).unbind(-2)[1], norm=norm)
+    held, size = torch.cuda.memory_allocated() - before, out.numel() * out.element_size()
+    # The bf16 output, the pair (twice its size) and the two logits; the fp32 inputs are 2 and 8 times its size.
+    assert held < 5.5 * size, f"the gate holds {held} bytes past its forward, its output being {size}"
+
+
 def test_the_normed_pair_is_the_eager_one():
     """Directly in fp32: through the gate, the norm's backward is a few percent of the hidden gradient's peak."""
     torch.manual_seed(0)
@@ -137,7 +150,7 @@ def test_the_normed_pair_carries_the_gradients_of_its_inputs(readers):
     results = []
     for carried in (True, False):
         inputs = [t.clone().requires_grad_(True) for t in (hidden, message)]
-        outputs = list(normed_pair(*inputs, EPS, torch.float32))
+        outputs = list(normed_pair(*inputs, EPS, torch.float32)[:3])
         if not carried:
             outputs[1:] = inputs
         sum((o * w).sum() for o, w, read in zip(outputs, weights, readers, strict=True) if read).backward()
@@ -205,6 +218,7 @@ def run(ctx) -> dict:
             f"gate_handed_its_norm[trained={trained_norm}]",
             lambda t=trained_norm: test_the_gate_handed_its_norm_is_the_norm_of_the_gate(t),
         )
+    record_check(checks, "gate_handed_its_norm_holds_neither_input", test_the_gate_handed_its_norm_holds_neither_input)
     record_check(checks, "normed_pair_is_eager", test_the_normed_pair_is_the_eager_one)
     for readers in ((True, True, True), (True, True, False), (False, True, True)):
         record_check(

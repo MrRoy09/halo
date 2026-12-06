@@ -121,7 +121,7 @@ def _message_gate_forward(
     norm's output: where the norm is the toolkit's fp32 one with a frozen weight, writing at the dtype the layer set
     on it, the combine and the norm are one kernel, which holds no combined states for the backward."""
     hidden_states, message = hidden_states.float(), message.float()
-    gate_inputs, hidden_states, message = normed_pair(
+    gate_inputs, hidden_states, message, rstd = normed_pair(
         hidden_states, message, self.norm.eps, self.down_proj.weight.dtype
     )
     # The down projection's output at its own dtype: upstream's round trip through fp32 to the gate weights' dtype
@@ -141,7 +141,9 @@ def _message_gate_forward(
     )
     if not fused:
         return norm(gated_blend(hidden_states, message, forget, gain))
-    return normed_gated_blend(hidden_states, message, forget, gain, norm.weight, norm.variance_epsilon, dtype)
+    return normed_gated_blend(
+        hidden_states, message, forget, gain, norm.weight, norm.variance_epsilon, dtype, gate_inputs, rstd
+    )
 
 
 def _gated_output_projection_forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
