@@ -1,6 +1,6 @@
 """A vanilla LoRA linear, ``x @ W.T + b + scaling * (x @ A.T) @ B.T``, with the adapter's product accumulated by the
 GEMMs themselves (``addmm_`` with ``alpha``) into the base output and, in the backward, into the input gradient, where
-PEFT runs a full-size scale and add each way."""
+PEFT runs a full-size scale and add each way; the adapter's own gradients take their scale from their GEMMs too."""
 
 import torch
 
@@ -20,10 +20,13 @@ class _LoraLinear(torch.autograd.Function):
     def backward(ctx, grad):
         flat, down, weight, lora_a, lora_b = ctx.saved_tensors
         grad = grad.reshape(-1, grad.shape[-1])
-        grad_down = (grad @ lora_b).mul_(ctx.scaling)
+        # beta=0 reads nothing of the empty tensor: the GEMM writes its scaled product, with no kernel to scale it.
+        grad_down = down.new_empty(down.shape).addmm_(grad, lora_b, beta=0, alpha=ctx.scaling)
         grad_x = (grad @ weight).addmm_(grad_down, lora_a).view(ctx.shape) if ctx.needs_input_grad[0] else None
         grad_a = grad_down.t() @ flat if ctx.needs_input_grad[3] else None
-        grad_b = (grad.t() @ down).mul_(ctx.scaling) if ctx.needs_input_grad[4] else None
+        grad_b = None
+        if ctx.needs_input_grad[4]:
+            grad_b = lora_b.new_empty(lora_b.shape).addmm_(grad.t(), down, beta=0, alpha=ctx.scaling)
         return grad_x, None, None, grad_a, grad_b, None
 
 
