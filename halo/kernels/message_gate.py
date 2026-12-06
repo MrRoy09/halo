@@ -7,6 +7,7 @@ row strides, so the views upstream unbinds from the stacked messages are read in
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 import triton
 import triton.language as tl
 from triton.language.extra.libdevice import tanh
@@ -195,15 +196,14 @@ def _sigmoid_gate_bwd_kernel(out_ptr, gate_ptr, dout_ptr, dattn_ptr, dgate_ptr, 
 
 
 @triton.jit
-def _blended_row(
-    hidden_ptr, message_ptr, forget_ptr, gain_ptr, row, width, stride_h, stride_m, cols, mask, h_scale, m_scale
-):
-    """One row's inputs and blend in fp32: ``h``, ``m``, ``tanh(forget)``, ``tanh(gain)`` and the blend. The scales
-    turn a stored normed row back into the input it was made from."""
+def _blended_row(hidden_ptr, message_ptr, logits_ptr, row, width, stride_h, stride_m, cols, mask, h_scale, m_scale):
+    """One row's inputs and blend in fp32: ``h``, ``m``, ``tanh(forget)``, ``tanh(gain)`` and the blend, the logits
+    one ``[rows, forget | gain]`` tensor. The scales turn a stored normed row back into the input it was made from."""
     h = tl.load(hidden_ptr + row * stride_h + cols, mask=mask, other=0.0).to(tl.float32) * h_scale
     m = tl.load(message_ptr + row * stride_m + cols, mask=mask, other=0.0).to(tl.float32) * m_scale
-    f = tanh(tl.load(forget_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32))
-    g = tanh(tl.load(gain_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32))
+    logits = logits_ptr + row * 2 * width + cols
+    f = tanh(tl.load(logits, mask=mask, other=0.0).to(tl.float32))
+    g = tanh(tl.load(logits + width, mask=mask, other=0.0).to(tl.float32))
     return h, m, f, g, (1 - f) * h + g * m
 
 
@@ -211,8 +211,7 @@ def _blended_row(
 def _normed_blend_fwd_kernel(
     hidden_ptr,
     message_ptr,
-    forget_ptr,
-    gain_ptr,
+    logits_ptr,
     weight_ptr,
     out_ptr,
     n_rows,
@@ -232,10 +231,10 @@ def _normed_blend_fwd_kernel(
         row = tl.program_id(0).to(tl.int64) * ROWS + r
         in_head, in_tail = (head < width) & (row < n_rows), (tail < width) & (row < n_rows)
         _, _, _, _, b_head = _blended_row(
-            hidden_ptr, message_ptr, forget_ptr, gain_ptr, row, width, stride_h, stride_m, head, in_head, 1.0, 1.0
+            hidden_ptr, message_ptr, logits_ptr, row, width, stride_h, stride_m, head, in_head, 1.0, 1.0
         )
         _, _, _, _, b_tail = _blended_row(
-            hidden_ptr, message_ptr, forget_ptr, gain_ptr, row, width, stride_h, stride_m, tail, in_tail, 1.0, 1.0
+            hidden_ptr, message_ptr, logits_ptr, row, width, stride_h, stride_m, tail, in_tail, 1.0, 1.0
         )
         rstd = tl.rsqrt((tl.sum(b_head * b_head) + tl.sum(b_tail * b_tail)) / width + eps)
         out = out_ptr + row * width
@@ -244,27 +243,26 @@ def _normed_blend_fwd_kernel(
 
 
 @triton.jit
-def _store_blend_grads(dh_ptr, dm_ptr, dforget_ptr, dgain_ptr, offs, mask, h, m, f, g, b, dy, rstd, projection):
+def _store_blend_grads(dh_ptr, dm_ptr, dlogits_ptr, row, width, cols, mask, h, m, f, g, b, dy, rstd, projection):
     """The four input gradients of one piece of a row, from the gradient ``dy`` over its weighted norm's input."""
     db = rstd * dy - b * (rstd * rstd * rstd) * projection
-    tl.store(dh_ptr + offs, (1 - f) * db, mask=mask)
-    tl.store(dm_ptr + offs, g * db, mask=mask)
-    tl.store(dforget_ptr + offs, -h * db * (1 - f * f), mask=mask)
-    tl.store(dgain_ptr + offs, m * db * (1 - g * g), mask=mask)
+    tl.store(dh_ptr + row * width + cols, (1 - f) * db, mask=mask)
+    tl.store(dm_ptr + row * width + cols, g * db, mask=mask)
+    dlogits = dlogits_ptr + row * 2 * width + cols
+    tl.store(dlogits, -h * db * (1 - f * f), mask=mask)
+    tl.store(dlogits + width, m * db * (1 - g * g), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
 def _normed_blend_bwd_kernel(
     pair_ptr,
     rstd_ptr,
-    forget_ptr,
-    gain_ptr,
+    logits_ptr,
     weight_ptr,
     dout_ptr,
     dh_ptr,
     dm_ptr,
-    dforget_ptr,
-    dgain_ptr,
+    dlogits_ptr,
     n_rows,
     width,
     eps,
@@ -283,25 +281,21 @@ def _normed_blend_bwd_kernel(
         stored = tl.minimum(row, n_rows - 1) * 2
         h_rms, m_rms = 1.0 / tl.load(rstd_ptr + stored), 1.0 / tl.load(rstd_ptr + stored + 1)
         h1, m1, f1, g1, b1 = _blended_row(
-            pair_ptr, pair_ptr + width, forget_ptr, gain_ptr, row, width, 2 * width, 2 * width, head, in_head,
-            h_rms, m_rms,
-        )  # fmt: skip
+            pair_ptr, pair_ptr + width, logits_ptr, row, width, 2 * width, 2 * width, head, in_head, h_rms, m_rms
+        )
         h2, m2, f2, g2, b2 = _blended_row(
-            pair_ptr, pair_ptr + width, forget_ptr, gain_ptr, row, width, 2 * width, 2 * width, tail, in_tail,
-            h_rms, m_rms,
-        )  # fmt: skip
+            pair_ptr, pair_ptr + width, logits_ptr, row, width, 2 * width, 2 * width, tail, in_tail, h_rms, m_rms
+        )
         dy1 = tl.load(dout_ptr + row * width + head, mask=in_head, other=0.0).to(tl.float32) * w_head
         dy2 = tl.load(dout_ptr + row * width + tail, mask=in_tail, other=0.0).to(tl.float32) * w_tail
         rstd = tl.rsqrt((tl.sum(b1 * b1) + tl.sum(b2 * b2)) / width + eps)
         projection = (tl.sum(dy1 * b1) + tl.sum(dy2 * b2)) / width
         _store_blend_grads(
-            dh_ptr, dm_ptr, dforget_ptr, dgain_ptr, row * width + head, in_head, h1, m1, f1, g1, b1, dy1, rstd,
-            projection,
-        )  # fmt: skip
+            dh_ptr, dm_ptr, dlogits_ptr, row, width, head, in_head, h1, m1, f1, g1, b1, dy1, rstd, projection
+        )
         _store_blend_grads(
-            dh_ptr, dm_ptr, dforget_ptr, dgain_ptr, row * width + tail, in_tail, h2, m2, f2, g2, b2, dy2, rstd,
-            projection,
-        )  # fmt: skip
+            dh_ptr, dm_ptr, dlogits_ptr, row, width, tail, in_tail, h2, m2, f2, g2, b2, dy2, rstd, projection
+        )
 
 
 def _flat_grid(n: int) -> tuple[int]:
@@ -400,36 +394,41 @@ class _GatedBlend(torch.autograd.Function):
 
 class _NormedGatedBlend(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, hidden, message, forget_logits, gain_logits, weight, eps, dtype, pair, rstd):
+    def forward(ctx, hidden, message, logits, weight, eps, dtype, pair, rstd, remade):
         h, m = _as_rows(hidden), _as_rows(message)
-        logits = [t.contiguous().view(h.shape) for t in (forget_logits, gain_logits)]
+        n_rows, width = h.shape
+        logits = logits.contiguous().view(n_rows, 2 * width)
         out = torch.empty(h.shape, device=h.device, dtype=dtype)
         ctx.launch = (
-            (triton.cdiv(h.shape[0], _NORMED_BLEND["ROWS"]),),
-            (*h.shape, eps),
-            {**row_pieces(h.shape[1]), **_NORMED_BLEND},
+            (triton.cdiv(n_rows, _NORMED_BLEND["ROWS"]),),
+            (n_rows, width, eps),
+            {**row_pieces(width), **_NORMED_BLEND},
         )
-        grid, (n_rows, width, _), tile = ctx.launch
+        grid, _, tile = ctx.launch
         if n_rows:
             _normed_blend_fwd_kernel[grid](
-                h, m, *logits, weight, out, n_rows, width, h.stride(0), m.stride(0), eps, **tile
+                h, m, logits, weight, out, n_rows, width, h.stride(0), m.stride(0), eps, **tile
             )
         # Neither the blend, which the backward makes again, nor its two fp32 inputs, which it reads back from the
-        # normed pair the gate's projections were handed.
-        ctx.save_for_backward(pair.reshape(n_rows, 2 * width), rstd, *logits, weight)
-        ctx.shape, ctx.dtypes = hidden.shape, (h.dtype, m.dtype, *(t.dtype for t in logits))
+        # normed pair the gate's projections were handed, nor logits it can make again.
+        ctx.save_for_backward(pair.reshape(n_rows, 2 * width), rstd, weight, *(() if remade else (logits,)))
+        ctx.remade, ctx.shape, ctx.dtypes = remade, hidden.shape, (h.dtype, m.dtype)
         return out.view(hidden.shape)
 
     @staticmethod
     def backward(ctx, grad_out):
-        pair, rstd, forget, gain, weight = ctx.saved_tensors
-        grads = [torch.empty(forget.shape, device=forget.device, dtype=dtype) for dtype in ctx.dtypes]
-        grid, args, tile = ctx.launch
-        if forget.shape[0]:
+        pair, rstd, weight, *held = ctx.saved_tensors
+        logits = held[0] if held else F.linear(*ctx.remade).view(pair.shape)
+        grid, (n_rows, width, eps), tile = ctx.launch
+        dh, dm = (torch.empty(n_rows, width, device=pair.device, dtype=dtype) for dtype in ctx.dtypes)
+        dlogits = torch.empty_like(logits)
+        if n_rows:
             _normed_blend_bwd_kernel[grid](
-                pair, rstd, forget, gain, weight, grad_out.contiguous().view(forget.shape), *grads, *args, **tile
-            )
-        return *(g.view(ctx.shape) for g in grads), None, None, None, None, None
+                pair, rstd, logits, weight, grad_out.contiguous().view(n_rows, width), dh, dm, dlogits,
+                n_rows, width, eps, **tile,
+            )  # fmt: skip
+        grads = dh.view(ctx.shape), dm.view(ctx.shape), dlogits.view(*ctx.shape[:-1], 2 * width)
+        return *grads, None, None, None, None, None, None
 
 
 class _SigmoidGate(torch.autograd.Function):
@@ -478,23 +477,23 @@ def gated_blend(hidden, message, forget_logits, gain_logits) -> torch.Tensor:
 def normed_gated_blend(
     hidden,
     message,
-    forget_logits,
-    gain_logits,
+    logits: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
     dtype: torch.dtype,
     pair: torch.Tensor,
     rstd: torch.Tensor,
+    remade: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
 ) -> torch.Tensor:
     """:func:`gated_blend` then the weighted RMSNorm its reader runs on it, ``blend * rsqrt(mean(blend²) + eps) *
-    weight`` in fp32 rounded once to ``dtype``, as one kernel per direction that holds no blend: the backward makes it
-    again from ``pair`` and ``rstd``, :func:`normed_pair`'s of the two inputs, so it holds neither input. CUDA only,
-    and ``weight`` frozen: it computes no weight gradient and raises on one."""
+    weight`` in fp32 rounded once to ``dtype``, as one kernel per direction, the two logits one ``[..., forget |
+    gain]`` tensor. It holds no blend: the backward makes it again from ``pair`` and ``rstd``, :func:`normed_pair`'s
+    of the two inputs, so it holds neither input. With ``remade``, the input, weight and bias ``F.linear`` made
+    ``logits`` from, none of them trained, it holds no logits either and makes them again. CUDA only, and ``weight``
+    frozen: it computes no weight gradient and raises on one."""
     if weight.requires_grad:
         raise ValueError("normed_gated_blend computes no weight gradient; run the norm after gated_blend instead")
-    return _NormedGatedBlend.apply(
-        hidden, message, forget_logits, gain_logits, weight, float(eps), dtype, pair.detach(), rstd
-    )
+    return _NormedGatedBlend.apply(hidden, message, logits, weight, float(eps), dtype, pair.detach(), rstd, remade)
 
 
 def sigmoid_gate(attn: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:

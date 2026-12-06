@@ -112,6 +112,16 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
     return linear(inputs.to(linear.weight.dtype))
 
 
+def _is_frozen_linear(linear: nn.Module) -> bool:
+    """A bare ``nn.Linear`` with nothing trained and no hook: its output is ``F.linear`` of its own tensors, which a
+    PEFT adapter's or an FSDP2 group's would not be."""
+    return (
+        type(linear) is nn.Linear
+        and not any(p.requires_grad for p in linear.parameters())
+        and not (linear._forward_pre_hooks or linear._forward_hooks)
+    )
+
+
 def _message_gate_forward(
     self, hidden_states: torch.Tensor, message: torch.Tensor, norm: nn.Module | None = None
 ) -> torch.Tensor:
@@ -127,10 +137,7 @@ def _message_gate_forward(
     # The down projection's output at its own dtype: upstream's round trip through fp32 to the gate weights' dtype
     # changes no value.
     gate_hidden_states = self.down_proj(gate_inputs)
-    forget = _gate_projection(self.forget_gate_proj, gate_hidden_states)
-    gain = _gate_projection(self.message_gate_proj, gate_hidden_states)
-    if norm is None:
-        return gated_blend(hidden_states, message, forget, gain)
+    projections = (self.forget_gate_proj, self.message_gate_proj)
     dtype = getattr(norm, OUTPUT_DTYPE_ATTR, None)
     fused = (
         hidden_states.is_cuda
@@ -140,9 +147,23 @@ def _message_gate_forward(
         and not norm.weight.requires_grad
     )
     if not fused:
-        return norm(gated_blend(hidden_states, message, forget, gain))
+        blend = gated_blend(hidden_states, message, *(_gate_projection(p, gate_hidden_states) for p in projections))
+        return blend if norm is None else norm(blend)
+    remade = None
+    if (
+        all(_is_frozen_linear(p) for p in projections)
+        and len({(p.weight.dtype, p.bias is None) for p in projections}) == 1
+    ):
+        # One GEMM for both gates, which the blend's backward runs again in place of holding the logits.
+        states = gate_hidden_states.to(projections[0].weight.dtype)
+        biased = projections[0].bias is not None
+        bias = torch.cat([p.bias for p in projections]) if biased else None
+        remade = (states.detach(), torch.cat([p.weight for p in projections]), bias)
+        logits = F.linear(states, *remade[1:])
+    else:
+        logits = torch.cat([_gate_projection(p, gate_hidden_states) for p in projections], dim=-1)
     return normed_gated_blend(
-        hidden_states, message, forget, gain, norm.weight, norm.variance_epsilon, dtype, gate_inputs, rstd
+        hidden_states, message, logits, norm.weight, norm.variance_epsilon, dtype, gate_inputs, rstd, remade
     )
 
 
