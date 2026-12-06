@@ -128,6 +128,25 @@ On compute capability 9.x and 10.x, torch's bf16 grouped GEMM runs a CUTLASS ker
 
 For the forward and the input gradient the rows per group are the received rows over the local expert count (their mean, not any one expert's), which change with every receive: under EP with the routing, at `ep_size` 1 with the micro-batch's token count. The weight gradient is ragged along its contraction, so its tile follows the weight's shape alone. Other dtypes and other architectures take a per-group matmul loop that reads the offsets back to the host. CUDA loads a kernel on its first launch, so the EP warm-up runs the expert FFN on both sides of the switch before the first dispatch ([Expert Parallelism](../parallelism/expert-parallelism.md#kernels)).
 
+### QuACK's tile for short groups
+
+On a B200, compute capability 10.0, `grouped_mm()` sends the forward and the input gradient to QuACK's CuTe grouped GEMM, `quack.gemm_interface` from the image's `quack-kernels` package, where the weight is bf16, both of its widths are 1,024 or more, and the rows per group average 256 or fewer. The tile is 128×256 over a 2-CTA cluster, pinned in `_quack_gemm()`, so QuACK's autotuner never runs.
+
+The output equals torch's bit for bit, and the kernel reads the offsets on the device, so a step replayed as a CUDA graph follows each replay's routing. Each operand layout compiles once, about a second apiece, inside the EP warm-up. Longer groups, narrower weights such as the expert-LoRA factors, the weight gradient and every other GPU stay on torch's kernel; `HALO_QUACK_GROUPED_MM=0` keeps it everywhere.
+
+Isolated on one B200 at Inkling-2-Mini's expert shapes, 128 experts of hidden 2304 and intermediate 1152 under top-8 routing, in milliseconds per call, torch then QuACK:
+
+| Tokens | Rows per group | Gate and up | Down | Input gradient, gate and up | Input gradient, down |
+|---|---|---|---|---|---|
+| 1,024 | 64 | 0.273, 0.208 | 0.191, 0.119 | 0.350, 0.219 | 0.191, 0.131 |
+| 2,048 | 128 | 0.286, 0.242 | 0.205, 0.145 | 0.365, 0.269 | 0.335, 0.273 |
+| 4,096 | 256 | 0.366, 0.357 | 0.239, 0.228 | 0.437, 0.434 | 0.287, 0.229 |
+| 8,192 | 512 | 0.573, 0.595 | 0.332, 0.505 | 0.759, 0.734 | 0.408, 0.382 |
+
+End to end on the Inkling-2-Mini LoRA row, one B200 at batch 1 with three launches a side, the swap takes 1,024 tokens from 8,720 to 9,387 tokens/s, 7.7% more, and 2,048 tokens from 12,933 to 13,679, 5.8% more. At 4,096 tokens it is level, 16,481 and 16,479.
+
+`tests/gpu/kernels/test_grouped_mm_quack.py` holds the equality, the row bound and the graph replay.
+
 ### Detection and disabling
 
 At model load the EP MoE layer enables grouped GEMM when `use_grouped_gemm` is on and `supports_grouped_mm()` (`halo/hardware.py`) holds: CUDA is available and the compute capability is 9.0 or above. A run asking for grouped GEMM on pre-SM90 hardware gets the loop path. A failing capability read raises, because the answer picks the expert weight layout, which every rank must share.
