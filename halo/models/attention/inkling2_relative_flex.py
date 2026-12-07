@@ -19,7 +19,6 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.hardware import is_blackwell_gpu
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 from halo.kernels.relative_attention import relative_attention
 
@@ -184,14 +183,15 @@ def _find_fa4_relative_attention() -> Callable | None:
 
 
 def _runs_fa4_relative_attention(query: torch.Tensor, extent: int) -> bool:
-    """bf16 at head width 128 (the width its hooks are validated at) on Blackwell, with a relative extent its aligned
-    vectors tile. A run under torch's deterministic algorithms keeps the Triton kernels, whose backward is atomic-free
-    where FA4 accumulates the query gradient with atomics."""
+    """bf16 at head width 128 (the width its hooks are validated at) on compute capability 10.x, the one FA4's SM100
+    kernels run on, with a relative extent its aligned vectors tile. A run under torch's deterministic algorithms keeps
+    the Triton kernels, whose backward is atomic-free where FA4 accumulates the query gradient with atomics."""
     return (
         query.dtype == torch.bfloat16
         and query.shape[-1] == 128
         and extent % 16 == 0
-        and is_blackwell_gpu()
+        and query.is_cuda
+        and torch.cuda.get_device_capability(query.device)[0] == 10
         and not torch.are_deterministic_algorithms_enabled()
     )
 
