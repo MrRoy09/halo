@@ -19,28 +19,6 @@ _TOKENS = 8
 _DYNAMIC_TOKENS = 16
 
 
-def short_convolution_eager(
-    x: torch.Tensor, weight: torch.Tensor, positions: torch.Tensor | None, mask: torch.Tensor | None
-) -> torch.Tensor:
-    """The reference the kernel is tested against: ``weight`` ``[hidden, K]``, ``positions`` ``[1, seq]``, ``mask``
-    ``[batch, seq]``."""
-    kernel_size, (batch, seq, _) = weight.shape[-1], x.shape
-    residual = x.float()
-    context = residual if mask is None else residual * mask[:, :, None]
-    context = context.to(weight.dtype)
-    index = torch.arange(seq, device=x.device)
-    out = torch.zeros_like(residual)
-    for lag in range(kernel_size):
-        valid = index >= lag
-        if positions is not None:
-            valid = valid & (positions >= lag)
-        shifted = torch.zeros_like(context)
-        shifted[:, lag:] = context[:, : seq - lag]
-        out = out + weight[:, kernel_size - 1 - lag].float() * shifted.float() * valid.expand(batch, seq)[..., None]
-    out = out.to(weight.dtype).float()
-    return ((out + residual) / math.sqrt(kernel_size + 1)).to(x.dtype)
-
-
 @triton.jit
 def _tap_valid(positions_ptr, b, t, seq, lag, stride_pb, HAS_POSITIONS: tl.constexpr):
     """Whether the tap at ``lag`` of token ``t`` reads a token of its own row and document."""
