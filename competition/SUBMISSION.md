@@ -38,6 +38,8 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 <!-- Where it does not help, what it costs, what you did not test. -->
 
+- Not bit-identical to the base: the router logits of a frozen router that is exact in bf16 are a bf16 tensor-core GEMM summed into fp32, equal to the fp32 GEMM's to the order of the sum, so a routing choice at a near tie can differ.
+
 ## Acknowledgment
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->

@@ -181,6 +181,7 @@ changes.
 | `halo/kernels/softcapped_glu.py` | `agent-docs/models/inkling2.md`, `agent-docs/optimization/liger-kernels.md` |
 | `halo/kernels/head_cross_entropy.py`, `halo/kernels/padded_head.py`, `halo/kernels/rms_norm.py`, `halo/kernels/softcap.py` | `agent-docs/models/inkling2.md` |
 | `halo/kernels/block_attention_residual.py` | `agent-docs/models/inkling2.md` |
+| `halo/kernels/router_logits.py` | `agent-docs/models/inkling2.md` |
 | `halo/kernels/l2_clip.py`, `halo/kernels/message_gate.py`, `halo/kernels/short_convolution.py` | `agent-docs/models/inkling2.md` |
 | `halo/kernels/relative_attention.py` | `agent-docs/models/inkling2.md`, `agent-docs/optimization/flash-attention.md` |
 | `halo/kernels/relative_attention_fa4.py` | `agent-docs/models/inkling2.md`, `agent-docs/optimization/flash-attention.md` |

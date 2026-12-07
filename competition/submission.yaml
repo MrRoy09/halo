@@ -157,7 +157,7 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
+notes: "Not bit-identical to the base: (1) Router logits. Where the router weight is frozen and exact in bf16, as the released one is, its logits are a bf16 tensor-core GEMM summed into fp32 (halo/kernels/router_logits.py) in place of the fp32 GEMM. They equal the fp32 logits to the order of an fp32 sum, about 3e-6 of the largest logit, so a routing choice at a near tie can differ, and the gradient of the router input is formed from a 16-bit head and remainder of the logits gradient."           # free form: anything else the judges should know
 limitations: ""     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

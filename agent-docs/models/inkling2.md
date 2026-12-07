@@ -22,7 +22,7 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). EP run
 
 ## EP layer
 
-`EPInkling2MoELayer` (`halo/distributed/expert_parallel/families/inkling2.py`) claims `Inkling2SparseMoeBlock` / `model_type: inkling2`, `inkling2_text`. It is the group-limited template at one group with no shared expert. The router logits run in fp32 even when a loader cast the router weight to the run dtype. The expert combine is the module's own `Inkling2SoftcappedSwiGLU`, so the two softcaps stay in the EP path, and Liger's class swap of it puts the fused kernel there.
+`EPInkling2MoELayer` (`halo/distributed/expert_parallel/families/inkling2.py`) claims `Inkling2SparseMoeBlock` / `model_type: inkling2`, `inkling2_text`. It is the group-limited template at one group with no shared expert. The router logits run in fp32 even when a loader cast the router weight to the run dtype. Where the weight is frozen and the 16-bit rows' dtype holds it exactly, as it holds the release's bf16 router, `halo/kernels/router_logits.py` sums a 16-bit GEMM into fp32 in place of the fp32 GEMM, which has no tensor-core kernel: the same logits to the order of an fp32 sum, with the rows' gradient from the logits' gradient split into a 16-bit head and its remainder. On a B200 the forward and backward of one call take 0.11 ms at 16,384 tokens where the fp32 GEMM took 0.54. The expert combine is the module's own `Inkling2SoftcappedSwiGLU`, so the two softcaps stay in the EP path, and Liger's class swap of it puts the fused kernel there.
 
 bf16 experts take the base fused-GLU storage, gather and sharded merge. That includes ETP (`tests/gpu/parallelism/ep/test_ep_family_vs_reference.py --family inkling2_text --expert-tp-size 2`, registered as EP+ETP on 4 GPUs).
 
