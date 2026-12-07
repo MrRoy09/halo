@@ -6,6 +6,7 @@ awaiting its backward; any other call runs the model's own forward. ``HALO_TRAIN
 from __future__ import annotations
 
 import functools
+import gc
 import logging
 from collections.abc import Callable
 from typing import NamedTuple
@@ -109,11 +110,22 @@ def _capture(model, upstream, embeds: torch.Tensor, key: tuple, kwargs: dict) ->
         replay = torch.cuda.make_graphed_callables(
             _Decoder(model, upstream, position_ids, kwargs), (sample,), allow_unused_input=True
         )
+    except torch.OutOfMemoryError:
+        replay = None
     except Exception as error:
         raise RuntimeError(
             f"Capturing {type(model).__name__}'s training step as a CUDA graph failed ({error}); a kernel in it syncs "
             "with the host or allocates outside the capture. Set HALO_TRAINING_GRAPHS=0 to train without graphs."
         ) from error
+    if replay is None:
+        # Outside the handler, whose traceback holds the capture's tensors: the eager step needs their memory back.
+        gc.collect()
+        torch.cuda.empty_cache()
+        logger.warning(
+            f"{type(model).__name__}'s training step at {tuple(embeds.shape)} did not fit in memory as a CUDA graph; "
+            "this run trains without graphs."
+        )
+        return _Graph(None, None, ())
     logger.info(f"Captured {type(model).__name__}'s training forward and backward at {tuple(embeds.shape)}.")
     return _Graph(key, replay, trainable)
 

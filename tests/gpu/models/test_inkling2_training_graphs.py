@@ -1,9 +1,9 @@
 #!/usr/bin/env python
 """Inkling-2-Mini's training forward and backward replayed from a CUDA graph match the eager steps exactly: losses and
 every gradient, over steps whose optimizer moves the weights in place, on Halo's deterministic Triton attention. The
-graph is captured once and replays every step, and a forward it does not fit runs eager and matches too: a padded row,
-a new length, a checkpointed layer, a second forward accumulating into held gradients, and a second forward before the
-first's backward, whose replay would overwrite the activations that backward reads."""
+graph is captured once and replays every step. A capture out of memory leaves the run eager, and so does a forward the
+graph does not fit: a padded row, a new length, a checkpointed layer, a second forward accumulating into held
+gradients, and a second forward before the first's backward, whose replay would overwrite what that backward reads."""
 
 import os
 from unittest import mock
@@ -97,6 +97,19 @@ def check_graphed_steps_are_eager_steps(path: str) -> None:
     log(f"  {STEPS} graphed steps bit-identical to eager")
 
 
+def check_a_capture_out_of_memory_trains_eager(path: str) -> None:
+    reference = _load(path)
+    rows = _rows(reference.config.get_text_config().vocab_size)
+    want = _train(reference, rows, graphs=False)
+    model = _load(path)
+    with mock.patch.object(torch.cuda, "make_graphed_callables", side_effect=torch.OutOfMemoryError) as captures:
+        got, replays = _replays(model, rows)
+    assert captures.call_count == 1, f"tried to capture {captures.call_count} times over {STEPS} steps"
+    assert replays == 0, f"{replays} steps replayed after the capture ran out of memory"
+    _same("capture_out_of_memory", got, want)
+    log(f"  {STEPS} eager steps after a capture out of memory")
+
+
 def check_steps_the_graph_does_not_fit_run_eager(path: str) -> None:
     vocab = _load(path).config.get_text_config().vocab_size
     padded = torch.ones(1, LENGTH, dtype=torch.long, device="cuda")
@@ -147,6 +160,9 @@ def run(ctx) -> dict:
     build_tiny_family_checkpoint(TINY_MOE_FAMILIES["inkling2_loop_text"], path, tokenizer, seed=0)
     checks: dict[str, bool] = {}
     record_check(checks, "graphed_steps_are_eager_steps", lambda: check_graphed_steps_are_eager_steps(path))
+    record_check(
+        checks, "capture_out_of_memory_trains_eager", lambda: check_a_capture_out_of_memory_trains_eager(path)
+    )
     record_check(checks, "unfit_steps_run_eager", lambda: check_steps_the_graph_does_not_fit_run_eager(path))
     return {"checks": checks}
 
