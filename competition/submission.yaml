@@ -28,13 +28,13 @@ track: "opt-inkling"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Inkling-2-Mini LoRA step time: fused kernels, FA4 relative attention, a CUDA-graph replay and a planned checkpointing"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Makes the single-GPU LoRA SFT step of Inkling-2-Mini faster on a B200 without changing what it trains. Fused Triton kernels replace the decoder's eager norms, clips, gates, short convolutions and expert activation (halo/kernels). The relative attention runs on FlashAttention-4's SM100 kernels, with the learned relative bias and its gradient carried through score hooks (halo/kernels/relative_attention_fa4.py). Where no layer is checkpointed, the decoder's forward and backward replay from one CUDA graph (halo/models/training_graphs.py). A plan priced from one probed step checkpoints only the layers the device cannot hold (halo/callbacks/gradient_checkpointing_plan.py). The LM head, the LoRA linears, the expert GEMMs and the router run on tensor-core kernels sized to their operands."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,10 +54,10 @@ base_commit: "70cd62be9e925056afac9b8fa005bb72573079f8"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  hardware: "B200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
   minutes: null     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
@@ -89,12 +89,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The data of the reference row inkling2-mini-sft-lora-1gpu, which the kit builds at a pinned revision and refuses to replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -120,7 +120,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal: every test, profile and benchmark run of this submission ran in Modal containers from the public Halo image, the GPU ones on one B200."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -149,16 +149,16 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on: ["Liger-Kernel (https://github.com/linkedin/Liger-Kernel)", "FlashAttention-4 and its CuTe DSL kernels (https://github.com/Dao-AILab/flash-attention)", "QuACK grouped GEMM (https://github.com/Dao-AILab/quack)", "Triton (https://github.com/triton-lang/triton)", "PyTorch CUDA graphs, torch.cuda.make_graphed_callables (https://github.com/pytorch/pytorch)"]       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "Not bit-identical to the base: (1) Router logits. Where the router weight is frozen and exact in bf16, as the released one is, its logits are a bf16 tensor-core GEMM summed into fp32 (halo/kernels/router_logits.py) in place of the fp32 GEMM. They equal the fp32 logits to the order of an fp32 sum, about 3e-6 of the largest logit, so a routing choice at a near tie can differ, and the gradient of the router input is formed from a 16-bit head and remainder of the logits gradient."           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+agents: [{name: "Claude Code", model: "claude-fable-5-2"}, {name: "Claude Code", model: "claude-sonnet-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
+notes: "The kit's checks pass at every point of the row: the same batches, the same step-1 loss within its 1% and losses inside the band. Within that, these parts are not bit-identical to the base. (1) Router logits: a bf16 tensor-core GEMM summed into fp32 where the router weight is frozen and exact in bf16, as the released one is (halo/kernels/router_logits.py). They equal the fp32 GEMM's to about 3e-6 of the largest logit, so a routing choice at a near tie can differ. (2) Fused Triton kernels for the RMS norms, L2 clips, message and output gates, short convolutions, block attention residual and the softcapped SwiGLU: the base's math in another order of operations, equal to bf16 rounding in their GPU tests. (3) Relative attention: Triton kernels of its own, and FlashAttention-4 on single-document bf16 rows on compute capability 10.x. Both match a dense fp32 reference to bf16 rounding. FA4's backward sums the query gradient with atomics, so its last bits vary from run to run; under torch's deterministic algorithms the Triton kernels run. (4) LM head and loss: the vocabulary padded to a multiple of 8, the softcap applied to the bf16 logits, and the loss scored a chunk of rows at a time. (5) LoRA linears: the adapter folded into the layer's GEMMs, so base and adapter outputs sum in another order. (6) Backwards that read a kernel's saved output where the base saved its input: gradients equal to rounding. Bit-identical parts: the CUDA-graph replay against the eager step on the Triton attention, QuACK's grouped GEMM against torch's, and a checkpointed layer's recompute. Memory: the checkpointing plan is on by default for this row and fills up to 90% of the device, so the peak is higher than the base's at some points and lower at others; the result's points list both."           # free form: anything else the judges should know
+limitations: "Measured on one B200 only. FA4 and the QuACK expert GEMM need compute capability 10.x; another GPU takes the Triton attention and torch's grouped GEMM, which were not measured for this submission. No other reference row was measured. The CUDA graph covers steps with no checkpointed layer; at the largest batches the plan checkpoints some layers and those steps run eager. The gains apply to LoRA on the attention layers with frozen experts and router: a trained router keeps the fp32 GEMM, and trained experts were not measured."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
