@@ -1,8 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
 gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
 stop at the start of each packed document, and as fused kernels the block and message attention residuals, the
-head-vector L2 clips, the message gates, the attention output gate, the static and dynamic short convolutions and the
-softcaps; the LM head runs padded to an aligned vocabulary, and scores chunk by chunk where the logits are skipped."""
+head-vector L2 clips, the message gates, the attention output gate and the static and dynamic short convolutions;
+the LM head runs padded to an aligned vocabulary, and scores chunk by chunk where the logits are skipped."""
 
 from __future__ import annotations
 
@@ -27,7 +27,6 @@ from halo.kernels.message_gate import gated_blend, normed_gated_blend, normed_pa
 from halo.kernels.padded_head import padded_head_logits
 from halo.kernels.rms_norm import OUTPUT_DTYPE_ATTR
 from halo.kernels.short_convolution import dynamic_short_convolution, short_convolution
-from halo.kernels.softcap import softcap
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, RelativeLogits
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.gradient_checkpointing_plan import PLANNED_BY_DEFAULT_ATTR
@@ -83,10 +82,6 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
 
 def _l2_clip_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     return l2_clip(hidden_states, None, self.threshold)
-
-
-def _softcap_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    return softcap(hidden_states, self.softcap)
 
 
 def _scaled_l2_clip_forward(
@@ -710,7 +705,6 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "_block_attention_residual_forward",
     )
     verify_upstream_parameters(cls("L2Clip").forward, ("self", "hidden_states"), "_l2_clip_forward")
-    verify_upstream_parameters(cls("Softcap").forward, ("self", "hidden_states"), "_softcap_forward")
     verify_upstream_parameters(
         cls("GatedOutputProjection").forward,
         ("self", "attn_output", "hidden_states"),
@@ -726,7 +720,6 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         verify_upstream_parameters(inspect.unwrap(cls(name).forward), parameters, "_causal_lm_forward")
     patch_layer_forward(router, _router_forward)
     patch_layer_forward(cls("L2Clip"), _l2_clip_forward)
-    patch_layer_forward(cls("Softcap"), _softcap_forward)
     patch_layer_forward(cls("GatedOutputProjection"), _gated_output_projection_forward)
     patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward)
     patch_layer_forward(cls("LogScaledL2Clip"), _log_scaled_l2_clip_forward)

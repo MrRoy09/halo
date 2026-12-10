@@ -578,7 +578,6 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_short_convolution.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_rms_norm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_router_logits.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
-    "kernels/test_softcap.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_tree_sparse_attention.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "glm5"), timeout=900
     ),
