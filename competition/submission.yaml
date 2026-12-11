@@ -148,7 +148,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -160,13 +160,13 @@ final_review: false
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on: ["Liger-Kernel (https://github.com/linkedin/Liger-Kernel)", "FlashAttention-4 and its CuTe DSL kernels (https://github.com/Dao-AILab/flash-attention)", "QuACK grouped GEMM (https://github.com/Dao-AILab/quack)", "Triton (https://github.com/triton-lang/triton)", "PyTorch CUDA graphs, torch.cuda.make_graphed_callables (https://github.com/pytorch/pytorch)"]       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://page-sprout-studio-90.lovable.app/"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: [{name: "Claude Code", model: "claude-fable-5-2"}, {name: "Claude Code", model: "claude-sonnet-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
+agents: [{name: "Claude Code", model: "claude-fable-5-2"}, {name: "Claude Code", model: "claude-opus-5-5"}, {name: "Claude Code", model: "claude-sonnet-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
 notes: "The kit's checks pass at every point of the row: the same batches, the same step-1 loss within its 1% and losses inside the band. Within that, these parts are not bit-identical to the base. (1) Fused Triton kernels for the RMS norms, L2 clips, message and output gates, short convolutions, block attention residual and the softcapped SwiGLU: the base's math in another order of operations, equal to bf16 rounding in their GPU tests. (2) Relative attention: Triton kernels of its own, and FlashAttention-4 on single-document bf16 rows on compute capability 10.x. Both match a dense fp32 reference to bf16 rounding. FA4's backward sums the query gradient with atomics, so its last bits vary from run to run; under torch's deterministic algorithms the Triton kernels run. (3) LM head and loss: the vocabulary padded to a multiple of 8, the softcap applied to the bf16 logits, and the loss scored a chunk of rows at a time. (4) LoRA linears: the adapter folded into the layer's GEMMs, so base and adapter outputs sum in another order. (5) Backwards that read a kernel's saved output where the base saved its input: gradients equal to rounding. Bit-identical parts: the CUDA-graph replay against the eager step on the Triton attention, QuACK's grouped GEMM against torch's, and a checkpointed layer's recompute. Memory: the checkpointing plan is on by default for this row and fills up to 90% of the device, so the peak is higher than the base's at some points and lower at others; the result's points list both."           # free form: anything else the judges should know
 limitations: "The result is from one B200. FA4 and the QuACK expert GEMM need compute capability 10.x; another GPU takes the Triton attention and torch's grouped GEMM. Other GPUs were tried once each on rented machines, one repeat a side on an earlier commit, so these are previews and no claim: on an H200 the row's 1k x 1, 1k x 8, 4k x 1 and 8k x 1 gave 4.61x and on an H100 its 1k x 1, 1k x 4, 2k x 1 and 4k x 1 gave 3.73x, both with the kit's one-repeat checks passing. The CUDA graph covers steps with no checkpointed layer; at the largest batches the plan checkpoints some layers and those steps run eager. The gains apply to LoRA on the attention layers with frozen experts and router; trained experts were not measured."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
