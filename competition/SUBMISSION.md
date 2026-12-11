@@ -24,6 +24,21 @@ The single-GPU LoRA SFT step of Inkling-2-Mini runs faster on a B200 and trains 
 <!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
 count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
 
+3,268.5 tokens/s/GPU on the base and 17,238.1 with the change, 5.27x: the geometric mean over the 9 points of the reference row `inkling2-mini-sft-lora-1gpu` that both sides fit. One B200, `thinkingmachines/Inkling-2-Mini`, 25 steps, seed 42, 3 interleaved repeats a side against base `70cd62be`. Every kit check passed on every repeat.
+
+| Point | Base tokens/s/GPU | With the change | Speedup |
+|---|---|---|---|
+| seq 1k, batch 1 | 1,389.5 | 9,850.0 | 7.09x |
+| seq 1k, batch 16 | 3,653.4 | 21,951.4 | 6.01x |
+| seq 2k, batch 1 | 2,775.6 | 14,129.8 | 5.09x |
+| seq 2k, batch 12 | 3,828.5 | 19,771.5 | 5.16x |
+| seq 4k, batch 1 | 3,783.1 | 16,956.3 | 4.48x |
+| seq 4k, batch 7 | 3,934.0 | 18,825.0 | 4.79x |
+| seq 8k, batch 1 | 3,839.9 | 18,899.2 | 4.92x |
+| seq 8k, batch 3 | 3,886.5 | 18,927.1 | 4.87x |
+| seq 16k, batch 1, also its largest batch | 3,553.2 | 19,487.2 | 5.48x |
+| seq 32k, batch 1 | does not fit | 16,569.8 | not counted |
+
 ## How to reproduce
 
 ```bash
@@ -32,7 +47,7 @@ python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1g
 
 <!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
 
-One B200.
+One B200, about 2 minutes.
 
 ## What it builds on
 

@@ -58,7 +58,7 @@ run:
   config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "B200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  minutes: 2     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,28 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "tokens per second per GPU, geometric mean over the reference row's points"        # what you measured, for example "tokens per second per GPU" or "task success"
+  unit: "tokens/s/GPU"
+  baseline: 3268.5    # headline number WITHOUT your change (base commit, or the base model)
+  value: 17238.1       # the same WITH it
+  repeats: 3     # how many times you measured each side. At least 3.
+  seed: 42
+  conditions: "reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded warm-up launch per side, 3 interleaved repeats per side, base 70cd62be9e925056afac9b8fa005bb72573079f8, gain 5.2741 (+427.41%): the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured: seq 32k, batch 1 does not fit on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch 1 53.6/55.0; seq 1k, largest batch that fits (16) 119.1/139.2; seq 2k, batch 1 58.0/60.6; seq 2k, largest batch that fits (12) 154.1/154.3; seq 4k, batch 1 66.7/71.9; seq 4k, largest batch that fits (7) 171.5/154.7; seq 8k, batch 1 84.2/94.3; seq 8k, largest batch that fits (3) 154.1/154.3; seq 16k, batch 1 119.1/139.2; seq 16k, largest batch that fits (1) 119.1/139.2; seq 32k, batch 1 -/153.7; seq 32k, largest batch that fits (1) -/153.7. Median seconds from launch to the end of step 1, base/head: seq 1k, batch 1 46.0/41.3; seq 1k, largest batch that fits (16) 50.3/42.6; seq 2k, batch 1 45.9/41.3; seq 2k, largest batch that fits (12) 51.9/42.5; seq 4k, batch 1 46.1/41.2; seq 4k, largest batch that fits (7) 52.5/42.5; seq 8k, batch 1 46.8/41.7; seq 8k, largest batch that fits (3) 52.1/43.0; seq 16k, batch 1 54.4/46.7; seq 16k, largest batch that fits (1) 54.4/46.7; seq 32k, batch 1 -/45.5; seq 32k, largest batch that fits (1) -/45.5. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 49.0/44.4; seq 1k, largest batch that fits (16) 68.2/50.9; seq 2k, batch 1 48.9/44.5; seq 2k, largest batch that fits (12) 77.6/48.6; seq 4k, batch 1 50.4/45.0; seq 4k, largest batch that fits (7) 82.8/49.5; seq 8k, batch 1 55.4/47.1; seq 8k, largest batch that fits (3) 77.4/49.2; seq 16k, batch 1 72.5/55.8; seq 16k, largest batch that fits (1) 72.5/55.8; seq 32k, batch 1 -/54.4; seq 32k, largest batch that fits (1) -/54.4. Step-1 gradient norm, the base's median and range and the head's median, printed and not judged: seq 1k, batch 1 0.8 (0.8 to 0.8)/0.5; seq 1k, largest batch that fits (16) 0.3 (0.3 to 0.3)/0.3; seq 2k, batch 1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that fits (12) 0.2 (0.2 to 0.2)/0.2; seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3; seq 4k, largest batch that fits (7) 0.2 (0.2 to 0.2)/0.2; seq 8k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 8k, largest batch that fits (3) 0.2 (0.2 to 0.2)/0.2; seq 16k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 16k, largest batch that fits (1) 0.2 (0.2 to 0.2)/0.2; seq 32k, batch 1 - (- to -)/0.2; seq 32k, largest batch that fits (1) - (- to -)/0.2. The update record, printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether every repeat's optimizer steps matched the first base repeat's: seq 1k, batch 1 240/240, as the first base repeat; seq 1k, largest batch that fits (16) 240/240, as the first base repeat; seq 2k, batch 1 240/240, as the first base repeat; seq 2k, largest batch that fits (12) 240/240, as the first base repeat; seq 4k, batch 1 240/240, as the first base repeat; seq 4k, largest batch that fits (7) 240/240, as the first base repeat; seq 8k, batch 1 240/240, as the first base repeat; seq 8k, largest batch that fits (3) 240/240, as the first base repeat; seq 16k, batch 1 240/240, as the first base repeat; seq 16k, largest batch that fits (1) 240/240, as the first base repeat."    # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+    - {label: "seq 1k, batch 1", baseline: 1389.5, value: 9850.0}
+    - {label: "seq 1k, largest batch that fits (16)", baseline: 3653.4, value: 21951.4}
+    - {label: "seq 2k, batch 1", baseline: 2775.6, value: 14129.8}
+    - {label: "seq 2k, largest batch that fits (12)", baseline: 3828.5, value: 19771.5}
+    - {label: "seq 4k, batch 1", baseline: 3783.1, value: 16956.3}
+    - {label: "seq 4k, largest batch that fits (7)", baseline: 3934.0, value: 18825.0}
+    - {label: "seq 8k, batch 1", baseline: 3839.9, value: 18899.2}
+    - {label: "seq 8k, largest batch that fits (3)", baseline: 3886.5, value: 18927.1}
+    - {label: "seq 16k, batch 1", baseline: 3553.2, value: 19487.2}
+    - {label: "seq 16k, largest batch that fits (1)", baseline: 3553.2, value: 19487.2}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
