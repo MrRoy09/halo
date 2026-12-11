@@ -52,7 +52,7 @@ One B200.
 - No other reference row was measured.
 - The CUDA graph covers steps with no checkpointed layer. At the largest batches the plan checkpoints some layers and those steps run eager.
 - The gains apply to LoRA on the attention layers with frozen experts and router.
-- Not bit-identical to the base, inside the kit's loss checks: the router logits, the fused kernels, the relative attention, the LM head and loss, and the LoRA linears. The manifest's `notes` say how each differs.
+- Not bit-identical to the base, inside the kit's loss checks: the fused kernels, the relative attention, the LM head and loss, and the LoRA linears. The manifest's `notes` say how each differs.
 
 ## Acknowledgment
 

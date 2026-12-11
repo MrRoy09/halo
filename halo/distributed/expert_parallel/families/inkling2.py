@@ -13,7 +13,6 @@ from halo.kernels.fused_glu import fused_glu_enabled
 from halo.kernels.grouped_mm import QUACK_GATHER_MIN_MEAN_ROWS, gathered_grouped_mm
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute
 from halo.kernels.moe_route_sort import sort_routing_by_expert
-from halo.kernels.router_logits import frozen_router_logits
 from halo.models.moe.family_specs import INKLING2, INKLING2_LOOP
 
 
@@ -31,12 +30,9 @@ class EPInkling2MoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32, as the upstream router; the weight is upcast too, since a loader may have cast it to the run
-        dtype. 16-bit rows a frozen weight is exact in take the tensor-core GEMM that sums them into fp32."""
+        dtype."""
         with torch.amp.autocast("cuda", enabled=False):
-            logits = frozen_router_logits(flat, self.gate.weight)
-            if logits is None:
-                logits = F.linear(self._router_input(flat).float(), self.gate.weight.float())
-            return logits
+            return F.linear(self._router_input(flat).float(), self.gate.weight.float())
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         """``Inkling2SoftcappedSwiGLU(gate, up)`` is the whole combine. The latch takes the bound ``forward``: assigning
