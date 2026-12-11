@@ -17,7 +17,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 <!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
 
-The single-GPU LoRA SFT step of Inkling-2-Mini runs faster on a B200 and trains the same rows to the same losses. Fused Triton kernels in `halo/kernels` replace the decoder's eager norms, clips, gates, short convolutions and expert activation. The relative attention runs on FlashAttention-4's SM100 kernels, which take the learned relative bias and return its gradient through score hooks. Where no layer is checkpointed, the decoder's forward and backward replay from one CUDA graph. A plan priced from one probed step checkpoints only the layers the device cannot hold. The LM head, the LoRA linears, the expert GEMMs and the router run on tensor-core kernels sized to their operands.
+The single-GPU LoRA SFT step of Inkling-2-Mini runs faster on a B200 and trains the same rows to the same losses. Fused Triton kernels in `halo/kernels` replace the decoder's eager norms, clips, gates, short convolutions and expert activation. The relative attention runs on FlashAttention-4's SM100 kernels, which take the learned relative bias and return its gradient through score hooks. Where no layer is checkpointed, the decoder's forward and backward replay from one CUDA graph. A plan priced from one probed step checkpoints only the layers the device cannot hold. The LM head, the LoRA linears and the expert GEMMs run on tensor-core kernels sized to their operands.
 
 ## Result
 
@@ -63,8 +63,8 @@ One B200, about 2 minutes.
 
 <!-- Where it does not help, what it costs, what you did not test. -->
 
-- Measured on one B200 only. FA4 and the QuACK expert GEMM need compute capability 10.x; another GPU takes the Triton attention and torch's grouped GEMM, which were not measured.
-- No other reference row was measured.
+- The result is from one B200. FA4 and the QuACK expert GEMM need compute capability 10.x; another GPU takes the Triton attention and torch's grouped GEMM.
+- Previews only, one repeat a side on an earlier commit, no claim: 4.61x over four of the row's points on an H200 and 3.73x over four on an H100, with the kit's one-repeat checks passing.
 - The CUDA graph covers steps with no checkpointed layer. At the largest batches the plan checkpoints some layers and those steps run eager.
 - The gains apply to LoRA on the attention layers with frozen experts and router.
 - Not bit-identical to the base, inside the kit's loss checks: the fused kernels, the relative attention, the LM head and loss, and the LoRA linears. The manifest's `notes` say how each differs.
